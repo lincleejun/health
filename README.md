@@ -34,6 +34,7 @@ Synced from Garmin Connect each day (11 daily endpoints, plus activities):
 | `whoop.day` | daily | recovery score, resting HR, HRV, SpO2, skin temperature, day strain, main sleep duration/stages/performance |
 | `whoop.sleeps`, `whoop.workouts` | per sleep / workout | naps included; sport, strain, HR, calories |
 
+- `app.episodes(from, to)` answers "what was I doing?": recorded workouts and sleeps, plus elevated-heart-rate stretches no device recorded, named from your usual week in `app.routine` (fill that table yourself; it starts empty). The web app's Timeline page draws them over the heart-rate or stress curve for a day, week or month.
 - Raw API responses are stored unchanged as `jsonb` in `garmin.daily(metric, day, data)` and `garmin.activity(id, start_time, data)`. The views above are projections, so new Garmin fields need no migration.
 - Schema: [`db/schema.sql`](db/schema.sql). Agent guide: [`skills/health/SKILL.md`](skills/health/SKILL.md).
 - Each sync re-fetches the last 2 days (watches upload late), plus any day in the last 14 that is still missing wellness data. The first sync backfills 30 days; pick an earlier date on the home page to backfill more.

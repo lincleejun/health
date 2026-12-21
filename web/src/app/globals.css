@@ -127,3 +127,13 @@ a.item{color:inherit}
 .tooltip b{font-variant-numeric:tabular-nums}
 .wide details{margin-top:10px;font-size:13px;color:var(--muted)}
 .wide table{margin-top:6px;border-collapse:collapse;font-variant-numeric:tabular-nums}.wide td{padding:2px 14px 2px 0}
+.chart .band,.legend i.band,.line i.band{opacity:.22}
+.band.workout{fill:var(--c-workout);background:var(--c-workout)}
+.band.unrecorded{fill:var(--c-unrecorded);background:var(--c-unrecorded)}
+.band.sleep{fill:var(--faint);background:var(--faint)}
+:root{--c-workout:#257de0;--c-unrecorded:#f47230}
+@media (prefers-color-scheme: dark){:root{--c-workout:#338ced;--c-unrecorded:#e76624}}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);margin-top:8px}
+.legend i.band,.line i.band{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;opacity:.8}
+.line .hr{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.line div:first-child::first-letter{text-transform:uppercase}

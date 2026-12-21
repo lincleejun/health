@@ -64,7 +64,7 @@ def init_db():
         conn.execute(sql.SQL("ALTER ROLE health_ro PASSWORD {}").format(ro_password))
         conn.execute("ALTER ROLE health_ro SET default_transaction_read_only = on")
         conn.execute("ALTER ROLE health_ro SET statement_timeout = '30s'")
-        for schema in ("garmin", "whoop"):
+        for schema in ("garmin", "whoop", "app"):
             conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO health_ro")
             conn.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO health_ro")
             conn.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO health_ro")

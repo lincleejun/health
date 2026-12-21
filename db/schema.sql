@@ -200,3 +200,65 @@ SELECT id, start_time,
        (data->'score'->>'percent_recorded')::numeric          AS percent_recorded
   FROM whoop.record WHERE kind = 'workout';
 COMMENT ON VIEW whoop.workouts IS 'WHOOP workouts. Compare hr_avg/hr_max with the garmin.activities row that overlaps in time.';
+
+
+-- ---- What was I doing? ----
+CREATE SCHEMA IF NOT EXISTS app;
+
+-- The owner's usual week, used only to name an elevated-heart-rate episode no device recorded as a workout
+-- (e.g. a gym session). dow: ISO weekdays, 1 = Monday .. 7 = Sunday. Times are in the database timezone.
+CREATE TABLE IF NOT EXISTS app.routine (
+  label      text  NOT NULL,
+  dow        int[] NOT NULL,
+  start_time time  NOT NULL,
+  end_time   time  NOT NULL,
+  PRIMARY KEY (label, start_time)
+);
+COMMENT ON TABLE app.routine IS 'The owner''s usual week (label, ISO weekdays, time range). Names unrecorded episodes in app.episodes.';
+
+-- Everything known about what happened in [from_day, to_day): workouts and sleeps the devices recorded, plus
+-- episodes detected from Garmin heart rate that no device recorded.
+-- ponytail: detection is a fixed threshold (min_hr, default 100 bpm; samples within 15 min merge; at least ~8 min).
+-- Make it relative to resting HR if 100 is wrong for you; it cannot tell a brisk walk from lifting.
+CREATE OR REPLACE FUNCTION app.episodes(from_day date, to_day date, min_hr int DEFAULT 100)
+RETURNS TABLE (start_time timestamptz, end_time timestamptz, source text, kind text, label text, hr_avg numeric, hr_max numeric)
+LANGUAGE sql STABLE AS $$
+  WITH recorded AS (
+    SELECT a.start_time, a.start_time + (a.data->>'duration')::numeric * interval '1 second' AS end_time,
+           'garmin' AS source, 'workout' AS kind, replace(a.data->'activityType'->>'typeKey', '_', ' ') AS label,
+           round((a.data->>'averageHR')::numeric) AS hr_avg, (a.data->>'maxHR')::numeric AS hr_max
+      FROM garmin.activity a
+     WHERE a.start_time >= from_day::timestamptz AND a.start_time < to_day::timestamptz
+    UNION ALL
+    SELECT w.start_time, (w.data->>'end')::timestamptz, 'whoop',
+           CASE w.kind WHEN 'sleep' THEN 'sleep' ELSE 'workout' END,
+           CASE WHEN w.kind = 'workout' THEN w.data->>'sport_name' WHEN (w.data->>'nap')::boolean THEN 'nap' ELSE 'sleep' END,
+           (w.data->'score'->>'average_heart_rate')::numeric, (w.data->'score'->>'max_heart_rate')::numeric
+      FROM whoop.record w
+     WHERE w.kind IN ('workout', 'sleep') AND (w.data->>'end')::timestamptz > from_day::timestamptz AND w.start_time < to_day::timestamptz
+  ), hr AS (
+    SELECT to_timestamp((e->>0)::bigint / 1000.0) AS ts, (e->>1)::numeric AS v
+      FROM garmin.daily d, jsonb_array_elements(d.data->'heartRateValues') e
+     WHERE d.metric = 'heart_rates' AND d.day >= from_day AND d.day < to_day
+       AND jsonb_typeof(d.data->'heartRateValues') = 'array' AND e->>1 IS NOT NULL
+  ), high AS (
+    SELECT ts, CASE WHEN ts - lag(ts) OVER (ORDER BY ts) <= interval '15 minutes' THEN 0 ELSE 1 END AS brk
+      FROM hr WHERE v >= min_hr
+  ), grouped AS (
+    SELECT ts, sum(brk) OVER (ORDER BY ts) AS grp FROM high
+  ), detected AS (
+    SELECT min(ts) AS s, max(ts) AS e FROM grouped GROUP BY grp HAVING count(*) >= 4
+  )
+  SELECT * FROM recorded
+  UNION ALL
+  SELECT d.s, d.e, 'detected', 'unrecorded',
+         coalesce((SELECT r.label FROM app.routine r
+                    WHERE extract(isodow FROM d.s)::int = ANY (r.dow)
+                      AND (d.s + (d.e - d.s) / 2)::time BETWEEN r.start_time AND r.end_time
+                    ORDER BY r.end_time - r.start_time LIMIT 1) || ' (from your routine)', 'elevated heart rate'),
+         (SELECT round(avg(v)) FROM hr WHERE ts BETWEEN d.s AND d.e), (SELECT max(v) FROM hr WHERE ts BETWEEN d.s AND d.e)
+    FROM detected d
+   WHERE NOT EXISTS (SELECT 1 FROM recorded r WHERE r.kind = 'workout' AND r.start_time < d.e AND r.end_time > d.s)
+   ORDER BY 1
+$$;
+COMMENT ON FUNCTION app.episodes IS 'What happened between two dates: recorded workouts and sleeps (Garmin, WHOOP) plus elevated-heart-rate episodes no device recorded, named from app.routine when they fit it. SELECT * FROM app.episodes(''2026-11-09'', ''2026-11-16'').';

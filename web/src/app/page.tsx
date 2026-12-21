@@ -19,7 +19,7 @@ export default async function Home() {
         </>
       )}
       <div className="sect">Charts</div>
-      <p style={{ marginTop: 6 }}><a className="btn sm" href="/stress">Stress</a></p>
+      <p style={{ marginTop: 6 }}><a className="btn sm" href="/timeline">Timeline: heart rate, stress and what you were doing</a></p>
       <div className="sect">MCP URL</div>
       <p className="mono" style={{ marginTop: 6 }}>{MCP_RESOURCE}</p>
       <p>Use this URL when adding a custom MCP server in ChatGPT or Claude, then sign in and authorize when prompted (requires a public HTTPS URL). Local agents use the access tokens below.</p>
