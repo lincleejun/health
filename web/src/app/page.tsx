@@ -20,12 +20,14 @@ const show = (metric: string, v: number | null) =>
 
 function Spark({ points, today }: { points: { day: string; value: number }[]; today: string }) {
   const max = Math.max(...points.map((p) => p.value), 1);
+  // start the scale a little below the lowest day: resting heart rate moves a few beats, invisible on a zero-based bar
+  const floor = Math.min(...points.map((p) => p.value), max) * 0.7;
   const w = 100 / 14;
   return (
     <svg viewBox="0 0 100 28" preserveAspectRatio="none" className="spark" role="img" aria-label="Last 14 days">
       {points.map((p) => {
         const i = 13 - Math.round((Date.parse(today) - Date.parse(p.day)) / 86400e3);
-        const h = Math.max(1, (p.value / max) * 26);
+        const h = Math.max(1, ((p.value - floor) / (max - floor || 1)) * 26);
         return <rect key={p.day} x={i * w + 0.6} width={w - 1.2} y={28 - h} height={h} rx={1} className={p.day === today ? "now" : ""}><title>{`${p.day}: ${+p.value.toFixed(1)}`}</title></rect>;
       })}
     </svg>

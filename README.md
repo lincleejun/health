@@ -114,6 +114,8 @@ PUBLIC_URL=https://health.example.com docker compose up -d
 - **ChatGPT:** Settings → Apps & Connectors → add a custom MCP server. Use URL `https://health.example.com/api/mcp` with OAuth, then sign in and allow "View health data", plus "Save what you tell it" if you want it to log meals, symptoms and the like.
 - **Claude.ai:** Settings → Connectors → add a custom connector with the same URL.
 
+The web app's home page is a read-only view of the same numbers: today against your usual, sleep, training, weight, food and what you told the assistant. Nothing is entered there; you tell the assistant instead.
+
 Tools:
 
 | Tool | What it does |
@@ -121,11 +123,11 @@ Tools:
 | `daily_brief(date)` | One day against your previous 28 days per device, what you did, what you logged, and questions the assistant should ask you |
 | `what_happened(from, to)` | Recorded workouts and sleeps, unrecorded elevated-heart-rate episodes, and your notes, in time order |
 | `about_me()` | Remembered facts and your usual week |
-| `log_note`, `delete_note` | Save or remove something you said: a meal, drink, caffeine, alcohol, symptom, mood, medication, what an activity was |
+| `log_note`, `delete_note` | Save or remove something you said: a meal (with estimated kcal and protein), your weight, a strength workout (exercise, kg, sets, reps), drink, caffeine, alcohol, symptom, mood, medication, what an activity was |
 | `remember`, `forget` | Lasting facts: goals, injuries, habits |
 | `schema()`, `query(sql)` | Everything else, as read-only SQL |
 
-The numbers come from the database (`app.metric`, `app.baseline(day)`, `app.episodes(from, to)`); the assistant only words them. A value is flagged high or low at 1.5 standard deviations from your own mean, and only once 7 earlier days exist.
+The numbers come from the database (`app.metric`, `app.baseline(day)`, `app.insights(day)`, `app.episodes(from, to)`); the assistant only words them. A value is flagged high or low at 1.5 standard deviations from your own mean, and only once 7 earlier days exist.
 
 ## Operate
 
