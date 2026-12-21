@@ -1,9 +1,9 @@
-# Sync Garmin data to Neon daily. The login token is stored in the database (public.garmin_token): read at runtime, written back after refresh.
+# Sync Garmin and WHOOP data to Neon every 3 hours. The login token is stored in the database (public.garmin_token): read at runtime, written back after refresh.
 name: garmin-sync
 
 on:
   schedule:
-    - cron: "0 15 * * *" # daily at 08:00 PDT / 07:00 PST (GitHub schedules can be delayed by minutes to tens of minutes)
+    - cron: "0 */3 * * *" # every 3 hours, so last night's sleep and recovery show up the same morning (GitHub schedules can be delayed by minutes to tens of minutes)
   workflow_dispatch:
     inputs:
       since:
