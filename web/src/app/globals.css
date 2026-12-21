@@ -152,3 +152,4 @@ a.item{color:inherit}
 .line .bar{display:block;max-width:220px}
 .say{font-size:13px;color:var(--muted);margin:8px 2px 0}.say q{color:var(--text)}
 @media (max-width:640px){.tiles{grid-template-columns:1fr 1fr}.cols{grid-template-columns:1fr}}
+.tiles>*,.cols>*,.line>div:first-child{min-width:0}

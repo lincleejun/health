@@ -35,6 +35,8 @@ Explore the structure with `jsonb_object_keys(data)`.
 
 - `app.metric(day, metric, source, value)`: every daily number from every device in one shape. Never mix sources for one metric: WHOOP measures resting HR and HRV during sleep, Garmin across the day.
 - `SELECT * FROM app.baseline('2026-12-20')`: that day against the previous 28 days of the same device, per metric: value, usual (mean), days in the baseline, z, flag (high / low / usual / baseline forming). "baseline forming" means fewer than 7 earlier days; do not call such a value unusual.
+- `SELECT app.insights('2026-12-20')`: analysis as JSON, each block with its own sample size: sleep (7 nights: average, need, debt, regularity), trend (7-day HRV / resting HR / recovery against the weeks before), training (this ISO week's heart-rate-zone minutes against the 150-minute guideline; strength only counts if logged), weight and food (from notes), running (Garmin VO2max).
+- Note data uses fixed keys: meal `{kcal, protein_g}` (estimates), weight `{kg}`, workout `{exercises: [{name, kg, sets, reps}]}`, mood `{score}`, caffeine `{mg}`, alcohol `{drinks}`.
 - `app.note(at, kind, text, data)` holds what the owner said (meals, caffeine, alcohol, symptoms, mood, what an activity was); `app.fact(key, value)` holds lasting facts. Use them to explain the numbers. This stdio MCP is read-only; notes are written through the web app's MCP tools.
 
 ## What was I doing?

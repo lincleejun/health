@@ -29,7 +29,7 @@ export async function brief(date?: string) {
   if (!notes.some((n) => n.kind === "meal")) ask.push("No meals logged for yesterday or today: what did you eat, and roughly when?");
   if (!insights[0].i.weight) ask.push("No weight on record: what do you weigh, and do you have a target?");
   if (!facts.length) ask.push("Nothing is remembered about you yet: what are you working toward (weight, strength, running, sleep)?");
-  if (unusual.length && !notes.length) ask.push(`${unusual.map((m) => `${m.metric} is ${m.flag}`).join(", ")}: anything different yesterday (late night, alcohol, illness, stress, hard training)?`);
+  if (unusual.length && !notes.length) ask.push(`${unusual.map((m) => `${m.metric.replace(/_h$/, " hours").replaceAll("_", " ")} is ${m.flag}`).join(", ")}: anything different yesterday (late night, alcohol, illness, stress, hard training)?`);
   return { day: d, timezone: (await rows("SHOW timezone"))[0].TimeZone, unusual, metrics: metrics as Metric[], sleep: sleep[0] ?? null, insights: insights[0].i, episodes_yesterday_and_today: episodes, notes, facts, ask_the_user: ask, history };
 }
 
