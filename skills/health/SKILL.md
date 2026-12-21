@@ -1,6 +1,6 @@
 ---
 name: health
-description: Query and analyze the user's own wearable health data (Garmin: heart rate, resting HR, sleep, HRV, stress, body battery, steps, activities/workouts; Oura and diet later). Use when the user asks about sleep, recovery, exercise, heart rate, stress, trends, or correlations.
+description: Query and analyze the user's own wearable health data (Garmin: heart rate, resting HR, sleep, HRV, stress, body battery, steps, activities/workouts; WHOOP: recovery, HRV, resting HR, strain, sleep, workouts). Use when the user asks about sleep, recovery, exercise, heart rate, stress, trends, or correlations.
 ---
 
 # Personal health database
@@ -22,6 +22,9 @@ Postgres; times are in the database timezone (check with `SHOW timezone`). The r
 | `garmin.hourly` | Hourly | Same as above |
 | `garmin.sample` | Raw samples | `(ts, metric, value)`, metric ∈ hr / stress / body_battery / steps / respiration |
 | `garmin.activities` | Per workout | Type, duration, distance, heart rate, training effect, load |
+| `whoop.day` | Daily (one WHOOP cycle) | Recovery score, resting HR, HRV (RMSSD ms), SpO2, skin temp, day strain, calories, main sleep duration/stages/performance |
+| `whoop.sleeps` | Per sleep | Every sleep including naps |
+| `whoop.workouts` | Per workout | Sport, duration, strain, heart rate, calories, distance |
 
 For fields not in the views, use the raw tables: `garmin.daily(metric, day, data jsonb)`, where metric is
 user_summary / sleep_data / heart_rates / stress_data / steps_data / hrv_data / respiration_data /
@@ -29,6 +32,9 @@ spo2_data / training_readiness / training_status / max_metrics; and `garmin.acti
 Explore the structure with `jsonb_object_keys(data)`.
 
 ## Notes
+
+- WHOOP raw records are in `whoop.record(kind, id, start_time, data jsonb)`, kind ∈ cycle / recovery / sleep / workout. The WHOOP API has no intraday heart rate, only per-day, per-sleep and per-workout aggregates.
+- Comparing devices: join `whoop.day` and `garmin.day` on `day`, and only use days where both have a value (check the overlap first; the devices are often not worn at the same time). The numbers are defined differently and do not have to match: WHOOP resting HR and HRV are measured during sleep (HRV as RMSSD), Garmin resting HR is a whole-day value. The cleanest check is the same workout on both: `whoop.workouts` vs `garmin.activities` with overlapping times, comparing `hr_avg` / `hr_max`.
 
 - Sleep is attributed to the wake-up day (`garmin.day.day` = the date you got up).
 - Today's data is incomplete (synced on a schedule, not real-time); exclude today when looking at trends.

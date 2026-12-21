@@ -121,3 +121,82 @@ SELECT id, start_time,
        (data->>'activityTrainingLoad')::numeric  AS training_load
   FROM garmin.activity;
 COMMENT ON VIEW garmin.activities IS 'Workouts (running, cycling, strength, etc.).';
+
+
+-- ---- WHOOP ----
+CREATE SCHEMA IF NOT EXISTS whoop;
+
+-- OAuth client id/secret plus the rotating access/refresh token. In public: the read-only role cannot see it
+CREATE TABLE IF NOT EXISTS public.whoop_token (
+  id         int         PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  data       jsonb       NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- One raw API record per row. kind = cycle / recovery / sleep / workout; a recovery's id is its cycle id
+CREATE TABLE IF NOT EXISTS whoop.record (
+  kind       text        NOT NULL,
+  id         text        NOT NULL,
+  start_time timestamptz,
+  data       jsonb       NOT NULL,
+  fetched_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (kind, id)
+);
+
+-- One row per WHOOP cycle (sleep onset to next sleep onset). day = wake-up date in the database timezone, so it
+-- joins to garmin.day. A cycle whose sleep is missing has no wake-up time: its start + 12h lands on the same date.
+CREATE OR REPLACE VIEW whoop.day AS
+SELECT coalesce((s.data->>'end')::timestamptz, c.start_time + interval '12 hours')::date AS day,
+       (r.data->'score'->>'recovery_score')::numeric        AS recovery_score,
+       (r.data->'score'->>'resting_heart_rate')::numeric    AS resting_hr,
+       round((r.data->'score'->>'hrv_rmssd_milli')::numeric, 1) AS hrv_rmssd,
+       round((r.data->'score'->>'spo2_percentage')::numeric, 1) AS spo2,
+       (r.data->'score'->>'skin_temp_celsius')::numeric     AS skin_temp_c,
+       (r.data->'score'->>'user_calibrating')::boolean      AS calibrating,
+       round((c.data->'score'->>'strain')::numeric, 1)      AS strain,
+       round((c.data->'score'->>'kilojoule')::numeric / 4.184) AS total_kcal,
+       (c.data->'score'->>'average_heart_rate')::numeric    AS hr_avg,
+       (c.data->'score'->>'max_heart_rate')::numeric        AS hr_max,
+       (s.data->>'start')::timestamptz                      AS sleep_start,
+       (s.data->>'end')::timestamptz                        AS sleep_end,
+       round(((st->>'total_light_sleep_time_milli')::numeric + (st->>'total_slow_wave_sleep_time_milli')::numeric
+              + (st->>'total_rem_sleep_time_milli')::numeric) / 3600000, 2) AS sleep_h,
+       round((st->>'total_slow_wave_sleep_time_milli')::numeric / 3600000, 2) AS deep_h,
+       round((st->>'total_rem_sleep_time_milli')::numeric / 3600000, 2)       AS rem_h,
+       round((st->>'total_awake_time_milli')::numeric / 3600000, 2)           AS awake_h,
+       round((st->>'total_in_bed_time_milli')::numeric / 3600000, 2)          AS in_bed_h,
+       (st->>'disturbance_count')::int                      AS disturbances,
+       (s.data->'score'->>'sleep_performance_percentage')::numeric AS sleep_performance,
+       round((s.data->'score'->>'sleep_efficiency_percentage')::numeric, 1) AS sleep_efficiency,
+       (s.data->'score'->>'sleep_consistency_percentage')::numeric AS sleep_consistency,
+       round((s.data->'score'->>'respiratory_rate')::numeric, 1) AS respiratory_rate,
+       c.id AS cycle_id
+  FROM whoop.record c
+  LEFT JOIN whoop.record r ON r.kind = 'recovery' AND r.id = c.id
+  LEFT JOIN whoop.record s ON s.kind = 'sleep'    AND s.id = r.data->>'sleep_id'
+  LEFT JOIN LATERAL (SELECT s.data->'score'->'stage_summary' AS st) x ON true
+ WHERE c.kind = 'cycle';
+COMMENT ON VIEW whoop.day IS 'WHOOP daily summary, one row per cycle: recovery score, resting HR, HRV (RMSSD ms), SpO2, skin temp, day strain, main sleep. day = wake-up date, joins to garmin.day.';
+
+CREATE OR REPLACE VIEW whoop.sleeps AS
+SELECT id, (data->>'start')::timestamptz AS start_time, (data->>'end')::timestamptz AS end_time,
+       (data->>'nap')::boolean AS nap,
+       round(((data->'score'->'stage_summary'->>'total_in_bed_time_milli')::numeric
+              - (data->'score'->'stage_summary'->>'total_awake_time_milli')::numeric) / 3600000, 2) AS sleep_h,
+       (data->'score'->>'sleep_performance_percentage')::numeric AS sleep_performance,
+       data->>'score_state' AS score_state
+  FROM whoop.record WHERE kind = 'sleep';
+COMMENT ON VIEW whoop.sleeps IS 'Every WHOOP sleep including naps (whoop.day only has the main sleep).';
+
+CREATE OR REPLACE VIEW whoop.workouts AS
+SELECT id, start_time,
+       data->>'sport_name' AS sport,
+       round(extract(epoch FROM (data->>'end')::timestamptz - start_time) / 60, 1) AS duration_min,
+       round((data->'score'->>'strain')::numeric, 1)          AS strain,
+       (data->'score'->>'average_heart_rate')::numeric        AS hr_avg,
+       (data->'score'->>'max_heart_rate')::numeric            AS hr_max,
+       round((data->'score'->>'kilojoule')::numeric / 4.184)  AS kcal,
+       round((data->'score'->>'distance_meter')::numeric / 1000, 2) AS distance_km,
+       (data->'score'->>'percent_recorded')::numeric          AS percent_recorded
+  FROM whoop.record WHERE kind = 'workout';
+COMMENT ON VIEW whoop.workouts IS 'WHOOP workouts. Compare hr_avg/hr_max with the garmin.activities row that overlaps in time.';

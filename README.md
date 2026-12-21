@@ -31,6 +31,8 @@ Synced from Garmin Connect each day (11 daily endpoints, plus activities):
 | `garmin.hourly` | hourly | same as above |
 | `garmin.sample` | raw samples | `(ts, metric, value)`: heart rate (~2 min), stress (3 min), body battery, steps (15 min), respiration |
 | `garmin.activities` | per workout | type, duration, distance, HR, training effect, load |
+| `whoop.day` | daily | recovery score, resting HR, HRV, SpO2, skin temperature, day strain, main sleep duration/stages/performance |
+| `whoop.sleeps`, `whoop.workouts` | per sleep / workout | naps included; sport, strain, HR, calories |
 
 - Raw API responses are stored unchanged as `jsonb` in `garmin.daily(metric, day, data)` and `garmin.activity(id, start_time, data)`. The views above are projections, so new Garmin fields need no migration.
 - Schema: [`db/schema.sql`](db/schema.sql). Agent guide: [`skills/health/SKILL.md`](skills/health/SKILL.md).
@@ -74,6 +76,16 @@ No configuration is needed. Optional settings go in a `.env` file next to `docke
 | `HEALTH_PORT` | `3000` | Local port (bound to 127.0.0.1) |
 | `PUBLIC_URL` | `http://localhost:3000` | Public HTTPS URL, needed for ChatGPT / Claude.ai |
 | `SYNC_INTERVAL_HOURS` | `6` | How often to sync Garmin |
+
+## WHOOP (optional)
+
+WHOOP is command-line only for now: it is not part of the Docker setup (no button on the home page, and the worker does not sync it). It needs a checkout with `uv`, the owner `DATABASE_URL` in `.env`, and a free WHOOP developer app:
+
+1. At https://developer-dashboard.whoop.com create an app with all `read:*` scopes and the redirect URL `http://localhost:8765/callback`.
+2. Run `uv run health.py whoop-login`, paste the Client ID and Client Secret, and approve access in the browser.
+3. Run `uv run health.py whoop-sync`. The first run fetches your whole history; run it on a schedule to stay current (the GitHub Action in this repo does, once a day).
+
+The WHOOP API provides daily, per-sleep and per-workout summaries, not continuous heart rate.
 
 ## Connect an AI assistant
 
