@@ -31,7 +31,10 @@ user_summary / sleep_data / heart_rates / stress_data / steps_data / hrv_data / 
 spo2_data / training_readiness / training_status / max_metrics; and `garmin.activity(id, start_time, data jsonb)`.
 Explore the structure with `jsonb_object_keys(data)`.
 
-## Notes
+## What was I doing?
+
+`SELECT * FROM app.episodes('2026-11-09', '2026-11-16')` lists what happened between two dates (end exclusive): workouts and sleeps the devices recorded, plus stretches of elevated Garmin heart rate (100+ bpm for about 8 minutes or more) that no device recorded. Unrecorded ones are named from `app.routine` (the owner's usual week: label, ISO weekdays, time range) when the time fits, e.g. "gym (from your routine)"; that name is a guess from the schedule, not a measurement. A third argument changes the 100 bpm threshold.
+
 
 - WHOOP raw records are in `whoop.record(kind, id, start_time, data jsonb)`, kind ∈ cycle / recovery / sleep / workout. The WHOOP API has no intraday heart rate, only per-day, per-sleep and per-workout aggregates.
 - Comparing devices: join `whoop.day` and `garmin.day` on `day`, and only use days where both have a value (check the overlap first; the devices are often not worn at the same time). The numbers are defined differently and do not have to match: WHOOP resting HR and HRV are measured during sleep (HRV as RMSSD), Garmin resting HR is a whole-day value. The cleanest check is the same workout on both: `whoop.workouts` vs `garmin.activities` with overlapping times, comparing `hr_avg` / `hr_max`.
