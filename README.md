@@ -1,6 +1,6 @@
 # health
 
-Your Garmin data in a Postgres database you own, exposed to AI assistants (ChatGPT, Claude, Claude Code, Codex) through a read-only MCP server. Ask questions in plain language and the assistant writes the SQL.
+Your Garmin and WHOOP data in a Postgres database you own, exposed to AI assistants (ChatGPT, Claude, Claude Code, Codex) through an MCP server. Ask how you are doing and the assistant answers from your own baseline; tell it what you ate or how you feel and it keeps that next to the device data.
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,7 @@ flowchart LR
 - "Give me a weekly recovery report: sleep, body battery, training readiness."
 - "Which hours of the day am I most stressed on workdays?"
 
-Everything runs on your machine. The assistant can only read; it cannot change or delete anything.
+Everything runs on your machine. The assistant can read all of it. If you allow "Save what you tell it" when connecting, it can also add and delete your own notes and remembered facts; it can never change device data.
 
 ## Data
 
@@ -42,7 +42,8 @@ Synced from Garmin Connect each day (11 daily endpoints, plus activities):
 
 **Privacy and safety**
 - Your Garmin password is used once to obtain a login token and is never stored. The token lives in the database, in a table the read-only role cannot see.
-- AI assistants query as `health_ro`: read-only transactions, a 30 s statement timeout, and no access to the login, session, or token tables.
+- AI assistants query as `health_ro`, a role that holds `SELECT` and nothing else: a 30 s statement timeout, and no access to the login, session, or token tables.
+- Notes and facts are written only by four fixed tools (`log_note`, `delete_note`, `remember`, `forget`), never by SQL from the assistant. They appear only for an OAuth grant that includes "Save what you tell it", and for access tokens you create on the home page.
 - Postgres is not exposed outside Docker, and the web app listens on `127.0.0.1` only. All passwords and secrets are randomly generated on first start.
 
 ## Install
@@ -108,10 +109,21 @@ claude mcp add health -- docker compose -f /path/to/health/docker-compose.yml ex
 PUBLIC_URL=https://health.example.com docker compose up -d
 ```
 
-- **ChatGPT:** Settings → Apps & Connectors → add a custom MCP server. Use URL `https://health.example.com/api/mcp` with OAuth, then sign in and allow "View health data".
+- **ChatGPT:** Settings → Apps & Connectors → add a custom MCP server. Use URL `https://health.example.com/api/mcp` with OAuth, then sign in and allow "View health data", plus "Save what you tell it" if you want it to log meals, symptoms and the like.
 - **Claude.ai:** Settings → Connectors → add a custom connector with the same URL.
 
-The MCP server has two tools: `schema()` lists tables and views with descriptions, and `query(sql)` runs read-only SQL.
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `daily_brief(date)` | One day against your previous 28 days per device, what you did, what you logged, and questions the assistant should ask you |
+| `what_happened(from, to)` | Recorded workouts and sleeps, unrecorded elevated-heart-rate episodes, and your notes, in time order |
+| `about_me()` | Remembered facts and your usual week |
+| `log_note`, `delete_note` | Save or remove something you said: a meal, drink, caffeine, alcohol, symptom, mood, medication, what an activity was |
+| `remember`, `forget` | Lasting facts: goals, injuries, habits |
+| `schema()`, `query(sql)` | Everything else, as read-only SQL |
+
+The numbers come from the database (`app.metric`, `app.baseline(day)`, `app.episodes(from, to)`); the assistant only words them. A value is flagged high or low at 1.5 standard deviations from your own mean, and only once 7 earlier days exist.
 
 ## Operate
 

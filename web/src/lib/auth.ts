@@ -39,7 +39,7 @@ export const auth = betterAuth({
       loginPage: "/sign-in",
       consentPage: "/consent",
       resource: MCP_RESOURCE,
-      scopes: ["openid", "profile", "offline_access", "health:read"],
+      scopes: ["openid", "profile", "offline_access", "health:read", "health:write"],
       // Most clients still use dynamic client registration (DCR); registering only records a client — reading data still requires the user to sign in and consent
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,

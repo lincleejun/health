@@ -1,6 +1,6 @@
 # Install guide (for coding agents)
 
-You are installing **health**, a self-hosted Garmin → Postgres → read-only MCP server, for the user on this machine. Follow the steps in order and run each check. Stop and report to the user if a step cannot be completed.
+You are installing **health**, a self-hosted Garmin → Postgres → MCP server, for the user on this machine. Follow the steps in order and run each check. Stop and report to the user if a step cannot be completed.
 
 Rules:
 - Never ask for, type, or store the user's Garmin password. The user enters it in the browser.
