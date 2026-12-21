@@ -262,3 +262,68 @@ LANGUAGE sql STABLE AS $$
    ORDER BY 1
 $$;
 COMMENT ON FUNCTION app.episodes IS 'What happened between two dates: recorded workouts and sleeps (Garmin, WHOOP) plus elevated-heart-rate episodes no device recorded, named from app.routine when they fit it. SELECT * FROM app.episodes(''2026-11-09'', ''2026-11-16'').';
+
+
+-- ---- What the owner tells the assistant ----
+-- Written only by the web app's fixed log/remember tools (owner connection); health_ro can read, never write.
+CREATE TABLE IF NOT EXISTS app.note (
+  id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  at         timestamptz NOT NULL DEFAULT now(),   -- when it happened, not when it was logged
+  kind       text        NOT NULL,                  -- meal / drink / caffeine / alcohol / symptom / mood / activity / medication / note
+  text       text        NOT NULL,
+  data       jsonb,                                 -- optional structure, e.g. {"kcal": 650} or {"score": 3}
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS note_at ON app.note (at);
+COMMENT ON TABLE app.note IS 'Things the owner said: meals, drinks, caffeine, alcohol, symptoms, mood, what an activity was. at = when it happened.';
+
+CREATE TABLE IF NOT EXISTS app.fact (
+  key        text        PRIMARY KEY,
+  value      text        NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE app.fact IS 'Long-lived facts about the owner: goals, injuries, habits, which wrist the band is on.';
+
+-- ---- One vocabulary across devices ----
+-- Every daily number as (day, metric, source, value). Sources are kept apart on purpose: WHOOP measures resting HR
+-- and HRV during sleep, Garmin over the whole day, so the same metric from two devices is not one series.
+CREATE OR REPLACE VIEW app.metric AS
+SELECT w.day, m.metric, 'whoop' AS source, m.value
+  FROM whoop.day w, LATERAL (VALUES
+    ('recovery', w.recovery_score), ('resting_hr', w.resting_hr), ('hrv', w.hrv_rmssd), ('sleep_h', w.sleep_h),
+    ('deep_h', w.deep_h), ('rem_h', w.rem_h), ('awake_h', w.awake_h), ('sleep_efficiency', w.sleep_efficiency),
+    ('respiratory_rate', w.respiratory_rate), ('skin_temp_c', w.skin_temp_c), ('spo2', w.spo2), ('strain', w.strain),
+    -- hours after noon, so 00:30 is 12.5 and bedtimes either side of midnight stay in order
+    ('bedtime', round((extract(epoch FROM w.sleep_start - (date_trunc('day', w.sleep_start - interval '12 hours') + interval '12 hours')) / 3600)::numeric, 2))
+  ) AS m(metric, value)
+ WHERE m.value IS NOT NULL
+UNION ALL
+SELECT g.day, m.metric, 'garmin', m.value
+  FROM garmin.day g, LATERAL (VALUES
+    ('resting_hr', g.resting_hr::numeric), ('hrv', g.hrv_last_night::numeric), ('sleep_h', round(g.sleep_h::numeric, 2)),
+    ('steps', nullif(g.steps, 0)::numeric), ('stress', g.stress_avg::numeric), ('body_battery_max', g.body_battery_max::numeric)
+  ) AS m(metric, value)
+ WHERE m.value IS NOT NULL;
+COMMENT ON VIEW app.metric IS 'All daily numbers from all devices as (day, metric, source, value). Never mix sources for one metric: the devices define them differently. bedtime = hours after noon.';
+
+-- A day against the owner's own recent normal: each metric with the mean of the same source over the previous
+-- 28 days (the day itself excluded). z = how many standard deviations away; null until 7 earlier days exist.
+CREATE OR REPLACE FUNCTION app.baseline(for_day date)
+RETURNS TABLE (metric text, source text, value numeric, usual numeric, days int, z numeric, flag text)
+LANGUAGE sql STABLE AS $$
+  SELECT t.metric, t.source, t.value, round(b.mean, 1), b.n::int,
+         CASE WHEN b.n >= 7 AND b.sd > 0 THEN round((t.value - b.mean) / b.sd, 1) END,
+         CASE WHEN b.n < 7 THEN 'baseline forming'
+              WHEN b.sd > 0 AND (t.value - b.mean) / b.sd >= 1.5 THEN 'high'
+              WHEN b.sd > 0 AND (t.value - b.mean) / b.sd <= -1.5 THEN 'low'
+              ELSE 'usual' END
+    FROM app.metric t
+    CROSS JOIN LATERAL (
+      SELECT avg(p.value) AS mean, stddev_samp(p.value) AS sd, count(*) AS n
+        FROM app.metric p
+       WHERE p.metric = t.metric AND p.source = t.source AND p.day < for_day AND p.day >= for_day - 28
+    ) b
+   WHERE t.day = for_day
+   ORDER BY t.source, t.metric
+$$;
+COMMENT ON FUNCTION app.baseline IS 'One day compared with the owner''s previous 28 days, per metric and device: value, usual (mean), days in the baseline, z-score, flag (high / low / usual / baseline forming). SELECT * FROM app.baseline(''2026-12-20'').';

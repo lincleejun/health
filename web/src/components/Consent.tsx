@@ -4,12 +4,13 @@ import { authClient } from "@/lib/auth-client";
 
 const LABELS: Record<string, { title: string; note: string }> = {
   "health:read": { title: "View health data", note: "Read-only access to heart rate, sleep, stress, steps, workouts, and other records" },
+  "health:write": { title: "Save what you tell it", note: "Add and delete your own notes (meals, symptoms, mood) and remembered facts. It cannot change device data" },
 };
 
 export function ConsentForm({ requested }: { requested: string[] }) {
   const ours = requested.filter((s) => s in LABELS);
   const base = requested.filter((s) => !(s in LABELS));
-  // Only "view" is checked by default; the user decides on the rest
+  // Only "view" is checked by default; saving notes is the user's choice to tick
   const [granted, setGranted] = useState(() => new Set<string>(ours.filter((s) => s === "health:read")));
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);

@@ -31,6 +31,12 @@ user_summary / sleep_data / heart_rates / stress_data / steps_data / hrv_data / 
 spo2_data / training_readiness / training_status / max_metrics; and `garmin.activity(id, start_time, data jsonb)`.
 Explore the structure with `jsonb_object_keys(data)`.
 
+## How am I doing?
+
+- `app.metric(day, metric, source, value)`: every daily number from every device in one shape. Never mix sources for one metric: WHOOP measures resting HR and HRV during sleep, Garmin across the day.
+- `SELECT * FROM app.baseline('2026-12-20')`: that day against the previous 28 days of the same device, per metric: value, usual (mean), days in the baseline, z, flag (high / low / usual / baseline forming). "baseline forming" means fewer than 7 earlier days; do not call such a value unusual.
+- `app.note(at, kind, text, data)` holds what the owner said (meals, caffeine, alcohol, symptoms, mood, what an activity was); `app.fact(key, value)` holds lasting facts. Use them to explain the numbers. This stdio MCP is read-only; notes are written through the web app's MCP tools.
+
 ## What was I doing?
 
 `SELECT * FROM app.episodes('2026-11-09', '2026-11-16')` lists what happened between two dates (end exclusive): workouts and sleeps the devices recorded, plus stretches of elevated Garmin heart rate (100+ bpm for about 8 minutes or more) that no device recorded. Unrecorded ones are named from `app.routine` (the owner's usual week: label, ISO weekdays, time range) when the time fits, e.g. "gym (from your routine)"; that name is a guess from the schedule, not a measurement. A third argument changes the 100 bpm threshold.
