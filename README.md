@@ -121,11 +121,21 @@ Tools:
 | Tool | What it does |
 |---|---|
 | `daily_brief(date)` | One day against your previous 28 days per device, what you did, what you logged, and questions the assistant should ask you |
+| `what_now()` | What to do at this moment, from fixed rules: train or not, tonight's bedtime, caffeine cut-off, alcohol, or "carry on" |
+| `capabilities()` | What can be answered today and what waits for a sensor or for you to log something |
 | `what_happened(from, to)` | Recorded workouts and sleeps, unrecorded elevated-heart-rate episodes, and your notes, in time order |
 | `about_me()` | Remembered facts and your usual week |
 | `log_note`, `delete_note` | Save or remove something you said: a meal (with estimated kcal and protein), your weight, a strength workout (exercise, kg, sets, reps), drink, caffeine, alcohol, symptom, mood, medication, what an activity was |
 | `remember`, `forget` | Lasting facts: goals, injuries, habits |
 | `schema()`, `query(sql)` | Everything else, as read-only SQL |
+
+Three database functions turn numbers into behaviour and action, and both the home page and the assistant read them:
+
+- `app.habits(day)`: the behaviour behind 14 days of data (late nights, moving bedtime, lying awake in bed, days without movement, skipped gym slots, short nights, drinking), each with how often, what it cost in your own next-morning numbers, and one change. A cost is stated only when both groups of days have 4 or more members.
+- `app.advice(day, at)`: what to do today. A low recovery with a known cause (hard day, late night, short night, logged drink) says "work as normal, fix it tonight"; with no cause it asks you; with nothing wrong it says "carry on".
+- `app.capability`: every question the system can answer, the direct or indirect signal behind it, and whether it is live, learning, or waiting for a sensor (intraday heart rate, glucose, calendar).
+
+Advice that fires is queued once per day and rule in `app.notification`. `uv run health.py notify` (run after each sync) sends unsent items as one plain-text POST to `NOTIFY_URL` if you set it, for example an ntfy topic or a chat webhook relay; without it they only show in the app and the assistant.
 
 The numbers come from the database (`app.metric`, `app.baseline(day)`, `app.insights(day)`, `app.episodes(from, to)`); the assistant only words them. A value is flagged high or low at 1.5 standard deviations from your own mean, and only once 7 earlier days exist.
 

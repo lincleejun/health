@@ -7,8 +7,11 @@ import { brief, NOTES, rows } from "./brief";
 import { pool, roPool } from "./db";
 
 // ChatGPT reads only the start of this, so the first paragraph has to stand alone.
-const INSTRUCTIONS = `The user's own health data (WHOOP, Garmin) plus what they tell you. Start with daily_brief: today against their own 28-day normal, what they did, what they logged, and questions to ask them. When they mention food, drink, caffeine, alcohol, symptoms, mood or what an activity was, save it with log_note right away. Never diagnose; quote numbers with the day count behind them.
+const INSTRUCTIONS = `The user's own health data (WHOOP, Garmin) plus what they tell you. For "how am I / what should I do", call what_now or daily_brief and lead with its advice: one action each, with the reason, in the user's language. The advice and habits come from fixed rules over the user's own data: relay them, do not add your own, and never tell the user to work less unless a rule says so. When they mention food, drink, caffeine, alcohol, weight, a workout, symptoms or mood, save it with log_note right away. Never diagnose.
 
+- what_now for "what should I do now": today's actions for this moment (train or not, tonight's bedtime, caffeine cut-off, alcohol), kind do / keep / ask / watch. "keep" means nothing is wrong: say so plainly. "ask" means the data cannot explain itself: ask the question, then log_note the answer.
+- daily_brief.habits is the behaviour behind the numbers (late nights, moving bedtime, lying awake, days without movement, skipped gym, drinking), each with how often, its measured cost and one change. Bring up the bad ones; a cost is real only when the row states numbers.
+- capabilities lists what can be answered today and what waits for a sensor or for the user to log something.
 - daily_brief(date) first; what_happened(from, to) for "what was I doing"; about_me for goals, habits and routine.
 - Flags (high / low) compare a value with the user's previous 28 days from the same device. "baseline forming" means fewer than 7 earlier days: report the number, do not call it unusual.
 - Devices are never mixed in one series: WHOOP measures resting HR and HRV during sleep, Garmin across the day. WHOOP has no intraday heart rate, so unrecorded-episode detection and stress exist only on days the Garmin was worn.
@@ -48,6 +51,22 @@ export function buildMcpServer(canWrite: boolean) {
       if (!b) return { note: "No device data yet." };
       return { ...b, history: undefined };
     });
+
+  tool("what_now",
+    "Use this when the user asks what they should do now or today, whether to train, rest, keep working, have a coffee or a drink, or when to sleep. Returns the actions that apply at this moment from fixed rules over their own data, each with its reason, plus where they are in their usual day.",
+    z.object({}), read,
+    async () => {
+      const b = await brief();
+      if (!b) return { note: "No device data yet." };
+      const [now] = await rows(
+        `SELECT to_char(now(), 'Dy HH24:MI') AS local_time,
+                (SELECT label FROM app.routine r WHERE extract(isodow FROM now())::int = ANY (r.dow) AND now()::time BETWEEN r.start_time AND r.end_time ORDER BY r.end_time - r.start_time LIMIT 1) AS usually_now,
+                (SELECT label || ' at ' || to_char(r.start_time, 'HH24:MI') FROM app.routine r WHERE extract(isodow FROM now())::int = ANY (r.dow) AND r.start_time > now()::time ORDER BY r.start_time LIMIT 1) AS usually_next`);
+      return { ...now, data_from: b.day, advice: b.advice, bad_habits: b.habits.filter((h) => h.verdict === "bad"), ask_the_user: b.ask_the_user };
+    });
+
+  tool("capabilities", "What this system can tell the user today, from which direct or indirect signal, and what is still learning or waiting for a sensor or for something to be logged.", z.object({}), read,
+    () => rows(`SELECT capability, signal, source, status FROM app.capability`));
 
   tool("what_happened",
     "Use this when the user asks what they were doing in a period or why heart rate or stress rose. Returns workouts and sleeps the devices recorded, elevated-heart-rate episodes nobody recorded, and the user's own notes, in time order.",

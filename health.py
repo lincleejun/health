@@ -5,6 +5,7 @@ uv run health.py garmin-login       log in to Garmin in the terminal; token is s
 uv run health.py garmin-sync        incremental sync; --since 2026-01-01 to backfill history
 uv run health.py whoop-login        authorize WHOOP in the browser (needs a WHOOP developer app); token is stored in the database
 uv run health.py whoop-sync         incremental sync; --since 2026-01-01 to re-fetch history
+uv run health.py notify             queue today's advice and send what is unsent to NOTIFY_URL, if set
 uv run health.py mcp                stdio MCP server (read-only)
 uv run health.py serve              background service in Docker: scheduled sync plus the Garmin login API for the web app
 """
@@ -307,6 +308,29 @@ def whoop_sync(since: str | None):
             print(f"WHOOP {kind}: {n}")
 
 
+def notify():
+    """Queue the advice that fired today (app.advice, once per day and rule), then deliver what is unsent.
+    Delivery is one plain-text POST to NOTIFY_URL: an ntfy topic, a Slack/Feishu/Telegram relay, anything that takes
+    a body. Without NOTIFY_URL the advice just waits in app.notification, where the web app and the assistant show it."""
+    with psycopg.connect(DSN) as conn:
+        queued = conn.execute("SELECT app.queue_notifications()").fetchone()[0]
+        conn.commit()
+        print(f"Queued {queued} notification(s)")
+        url = os.environ.get("NOTIFY_URL")
+        if not url:
+            return
+        rows = conn.execute(
+            "SELECT id, headline, action FROM app.notification WHERE delivered_at IS NULL AND day >= current_date - 1 ORDER BY id"
+        ).fetchall()
+        if not rows:
+            return
+        body = "\n\n".join(f"{headline}\n{action}" for _, headline, action in rows)
+        req = urllib.request.Request(url, data=body.encode(), headers={"Title": "Health", "Content-Type": "text/plain; charset=utf-8"})
+        urllib.request.urlopen(req, timeout=30).close()  # raises on failure, so nothing is marked delivered
+        conn.execute("UPDATE app.notification SET delivered_at = now() WHERE id = ANY(%s)", ([r[0] for r in rows],))
+        print(f"Delivered {len(rows)} notification(s)")
+
+
 def mcp_server():
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
@@ -526,6 +550,7 @@ if __name__ == "__main__":
     wl.add_argument("--callback", help="the URL the browser was redirected to, when the local port is in use")
     w = sub.add_parser("whoop-sync")
     w.add_argument("--since", help="re-fetch starting from this date, YYYY-MM-DD")
+    sub.add_parser("notify")
     sub.add_parser("mcp")
     sub.add_parser("serve")
     a = p.parse_args()
@@ -536,7 +561,7 @@ if __name__ == "__main__":
         sys.exit(f"Missing environment variables {', '.join(missing)}: add them to .env, or just run with docker compose")
     try:
         {"init-db": init_db, "garmin-login": garmin_login, "mcp": mcp_server, "serve": serve,
-         "whoop-login": lambda: whoop_login(a.callback), "whoop-sync": lambda: whoop_sync(a.since),
+         "whoop-login": lambda: whoop_login(a.callback), "notify": notify, "whoop-sync": lambda: whoop_sync(a.since),
          "garmin-sync": lambda: garmin_sync(a.since, a.backfill)}[a.cmd]()
     except RuntimeError as e:
         sys.exit(str(e))

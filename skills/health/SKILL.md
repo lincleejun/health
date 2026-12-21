@@ -39,6 +39,12 @@ Explore the structure with `jsonb_object_keys(data)`.
 - Note data uses fixed keys: meal `{kcal, protein_g}` (estimates), weight `{kg}`, workout `{exercises: [{name, kg, sets, reps}]}`, mood `{score}`, caffeine `{mg}`, alcohol `{drinks}`.
 - `app.note(at, kind, text, data)` holds what the owner said (meals, caffeine, alcohol, symptoms, mood, what an activity was); `app.fact(key, value)` holds lasting facts. Use them to explain the numbers. This stdio MCP is read-only; notes are written through the web app's MCP tools.
 
+## Behaviour and what to do
+
+- `SELECT * FROM app.habits('2026-12-20')`: habits over the 14 days before: verdict (bad / watch / good / unknown), how often, measured cost, one change. Lead with these when asked "what am I doing wrong".
+- `SELECT * FROM app.advice('2026-12-20')`: today's actions from fixed rules, kind do / keep / ask / watch. Relay them; do not invent advice. "keep" means nothing is wrong.
+- `SELECT * FROM app.capability`: what can be answered and what is waiting for a sensor or for something to be logged.
+
 ## What was I doing?
 
 `SELECT * FROM app.episodes('2026-11-09', '2026-11-16')` lists what happened between two dates (end exclusive): workouts and sleeps the devices recorded, plus stretches of elevated Garmin heart rate (100+ bpm for about 8 minutes or more) that no device recorded. Unrecorded ones are named from `app.routine` (the owner's usual week: label, ISO weekdays, time range) when the time fits, e.g. "gym (from your routine)"; that name is a guess from the schedule, not a measurement. A third argument changes the 100 bpm threshold.

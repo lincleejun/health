@@ -153,3 +153,7 @@ a.item{color:inherit}
 .say{font-size:13px;color:var(--muted);margin:8px 2px 0}.say q{color:var(--text)}
 @media (max-width:640px){.tiles{grid-template-columns:1fr 1fr}.cols{grid-template-columns:1fr}}
 .tiles>*,.cols>*,.line>div:first-child{min-width:0}
+.advice{padding:12px 14px}.advice .head{font-weight:650;font-size:16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.advice p{margin:6px 0 4px;font-size:15px}.advice small{color:var(--muted);font-size:12.5px;display:block}
+.advice.do{border-left:3px solid var(--bad)}.advice.keep{border-left:3px solid var(--accent)}.advice.ask{border-left:3px solid var(--warn)}
+.habit .badge{margin-right:8px}.habit small.change{color:var(--text)}
