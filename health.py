@@ -3,6 +3,8 @@
 uv run health.py init-db            create tables/views/read-only role (idempotent)
 uv run health.py garmin-login       log in to Garmin in the terminal; token is stored in the database
 uv run health.py garmin-sync        incremental sync; --since 2026-01-01 to backfill history
+uv run health.py whoop-login        authorize WHOOP in the browser (needs a WHOOP developer app); token is stored in the database
+uv run health.py whoop-sync         incremental sync; --since 2026-01-01 to re-fetch history
 uv run health.py mcp                stdio MCP server (read-only)
 uv run health.py serve              background service in Docker: scheduled sync plus the Garmin login API for the web app
 """
@@ -13,9 +15,13 @@ import datetime as dt
 import getpass
 import json
 import os
+import secrets
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -58,7 +64,7 @@ def init_db():
         conn.execute(sql.SQL("ALTER ROLE health_ro PASSWORD {}").format(ro_password))
         conn.execute("ALTER ROLE health_ro SET default_transaction_read_only = on")
         conn.execute("ALTER ROLE health_ro SET statement_timeout = '30s'")
-        for schema in ("garmin",):
+        for schema in ("garmin", "whoop"):
             conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO health_ro")
             conn.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO health_ro")
             conn.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO health_ro")
@@ -165,6 +171,140 @@ def _garmin_sync(api, since: str | None, backfill: int):
             )
         conn.commit()
         print(f"Activities: {len(acts)}")
+
+
+# ---- WHOOP (official API v2: daily/sleep/workout aggregates only, no continuous heart rate) ----
+WHOOP_API = "https://api.prod.whoop.com"
+WHOOP_REDIRECT = "http://localhost:8765/callback"  # must be registered as a Redirect URL in the WHOOP developer app
+WHOOP_SCOPE = "offline read:recovery read:cycles read:sleep read:workout read:body_measurement"
+WHOOP_KINDS = {
+    "cycle": "/developer/v2/cycle",
+    "recovery": "/developer/v2/recovery",
+    "sleep": "/developer/v2/activity/sleep",
+    "workout": "/developer/v2/activity/workout",
+}
+WHOOP_OVERLAP_DAYS = 7  # WHOOP rescores recent cycles/sleeps, so re-fetch the last week
+
+
+def whoop_http(url: str, token: str | None = None, form: dict | None = None) -> dict:
+    headers = {"User-Agent": "health-sync"} | ({"Authorization": f"Bearer {token}"} if token else {})
+    req = urllib.request.Request(url, data=form and urllib.parse.urlencode(form).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:  # the status alone says nothing; WHOOP explains in the body
+        raise RuntimeError(f"WHOOP {e.code} {url.split('?')[0]}: {e.read().decode(errors='replace')[:500]}") from e
+
+
+def whoop_token_request(client_id: str, client_secret: str, **grant) -> dict:
+    """Exchange a code or refresh token. The client id/secret are kept with the token (in public, hidden from
+    health_ro) so a scheduled sync needs nothing but DATABASE_URL."""
+    t = whoop_http(f"{WHOOP_API}/oauth/oauth2/token", form={"client_id": client_id, "client_secret": client_secret, **grant})
+    return {"client_id": client_id, "client_secret": client_secret, "access_token": t["access_token"],
+            "refresh_token": t["refresh_token"], "expires_at": time.time() + t["expires_in"]}
+
+
+def whoop_login(callback: str | None = None):
+    """Browser OAuth. Normally a one-shot local server catches the redirect. If the redirect port is taken by another
+    program, approve anyway and pass the URL from the address bar as --callback."""
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    client_id = os.environ.get("WHOOP_CLIENT_ID") or input("WHOOP Client ID: ")
+    client_secret = os.environ.get("WHOOP_CLIENT_SECRET") or getpass.getpass("WHOOP Client Secret: ")
+    # WHOOP requires exactly 8 characters. Derived from the secret so a second run (--callback) can still verify it
+    state = hashlib.sha256(client_secret.encode()).hexdigest()[:8]
+    got = {}
+
+    class Callback(BaseHTTPRequestHandler):
+        def do_GET(self):
+            got.update(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Done. You can close this tab and return to the terminal.")
+
+        def log_message(self, *args):
+            pass
+
+    if callback:
+        got.update(urllib.parse.parse_qsl(urllib.parse.urlsplit(callback).query))
+    else:
+        import webbrowser
+
+        redirect = urllib.parse.urlsplit(WHOOP_REDIRECT)
+        url = f"{WHOOP_API}/oauth/oauth2/auth?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": client_id, "redirect_uri": WHOOP_REDIRECT,
+            "scope": WHOOP_SCOPE, "state": state})
+        print(f"Open this URL and approve access:\n{url}")
+        try:
+            httpd = HTTPServer((redirect.hostname, redirect.port), Callback)
+        except OSError:
+            webbrowser.open(url)
+            raise RuntimeError(f"Port {redirect.port} is in use, so the redirect cannot be caught. Approve in the browser, "
+                               "then copy the URL it lands on and run: whoop-login --callback '<that URL>'") from None
+        with httpd:
+            webbrowser.open(url)
+            while "code" not in got and "error" not in got:
+                httpd.handle_request()
+    if "error" in got or got.get("state") != state:
+        raise RuntimeError(f"WHOOP authorization failed: {got.get('error_description') or got.get('error') or 'state mismatch'}")
+    token = whoop_token_request(client_id, client_secret, grant_type="authorization_code",
+                                code=got["code"], redirect_uri=WHOOP_REDIRECT)
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(
+            """INSERT INTO public.whoop_token (id, data) VALUES (1, %s)
+               ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()""",
+            (Jsonb(token),),
+        )
+    print("WHOOP connected; token saved to the database")
+
+
+def whoop_access_token(conn) -> str | None:
+    """Return a valid access token, refreshing if needed. WHOOP rotates the refresh token on every refresh and the
+    old one dies, so the row is locked while refreshing: two syncs (laptop + CI) cannot both spend the same token."""
+    row = conn.execute("SELECT data FROM public.whoop_token WHERE id = 1 FOR UPDATE").fetchone()
+    if not row:
+        return None
+    t = row[0]
+    if t["expires_at"] < time.time() + 120:
+        t = whoop_token_request(t["client_id"], t["client_secret"], grant_type="refresh_token",
+                                refresh_token=t["refresh_token"], scope="offline")
+        conn.execute("UPDATE public.whoop_token SET data = %s, updated_at = now() WHERE id = 1", (Jsonb(t),))
+    conn.commit()  # release the lock; the rotated token must survive even if the sync below fails
+    return t["access_token"]
+
+
+def whoop_sync(since: str | None):
+    with psycopg.connect(DSN) as conn:
+        token = whoop_access_token(conn)
+        if not token:
+            print("WHOOP is not connected; run whoop-login")  # not an error: scheduled syncs run this unconditionally
+            return
+        if since:
+            start = dt.date.fromisoformat(since).isoformat() + "T00:00:00Z"
+        else:  # first sync (empty table): no start filter, fetch the whole history
+            last = conn.execute("SELECT max(start_time) FROM whoop.record").fetchone()[0]
+            start = last and (last - dt.timedelta(days=WHOOP_OVERLAP_DAYS)).astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for kind, path in WHOOP_KINDS.items():
+            params = {"limit": 25} | ({"start": start} if start else {})
+            n = 0
+            while True:
+                # ponytail: no throttle; the limit is 100 requests/min (25 records each), add a sleep if a long backfill hits 429
+                page = whoop_http(f"{WHOOP_API}{path}?{urllib.parse.urlencode(params)}", token)
+                for rec in page["records"]:
+                    conn.execute(
+                        """INSERT INTO whoop.record (kind, id, start_time, data) VALUES (%s, %s, %s, %s)
+                           ON CONFLICT (kind, id) DO UPDATE SET start_time = EXCLUDED.start_time, data = EXCLUDED.data, fetched_at = now()""",
+                        # a recovery has no id of its own: it is keyed by its cycle
+                        (kind, str(rec.get("id", rec.get("cycle_id"))), rec.get("start") or rec["created_at"], Jsonb(rec)),
+                    )
+                n += len(page["records"])
+                if not page.get("next_token"):
+                    break
+                params["nextToken"] = page["next_token"]
+            conn.commit()
+            print(f"WHOOP {kind}: {n}")
 
 
 def mcp_server():
@@ -382,6 +522,10 @@ if __name__ == "__main__":
     s = sub.add_parser("garmin-sync")
     s.add_argument("--since", help="re-fetch starting from this date, YYYY-MM-DD")
     s.add_argument("--backfill", type=int, default=BACKFILL_DAYS, help="days to look back on the first sync")
+    wl = sub.add_parser("whoop-login")
+    wl.add_argument("--callback", help="the URL the browser was redirected to, when the local port is in use")
+    w = sub.add_parser("whoop-sync")
+    w.add_argument("--since", help="re-fetch starting from this date, YYYY-MM-DD")
     sub.add_parser("mcp")
     sub.add_parser("serve")
     a = p.parse_args()
@@ -392,6 +536,7 @@ if __name__ == "__main__":
         sys.exit(f"Missing environment variables {', '.join(missing)}: add them to .env, or just run with docker compose")
     try:
         {"init-db": init_db, "garmin-login": garmin_login, "mcp": mcp_server, "serve": serve,
+         "whoop-login": lambda: whoop_login(a.callback), "whoop-sync": lambda: whoop_sync(a.since),
          "garmin-sync": lambda: garmin_sync(a.since, a.backfill)}[a.cmd]()
     except RuntimeError as e:
         sys.exit(str(e))
