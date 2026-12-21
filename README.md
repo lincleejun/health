@@ -89,6 +89,8 @@ WHOOP is command-line only for now: it is not part of the Docker setup (no butto
 
 The WHOOP API provides daily, per-sleep and per-workout summaries, not continuous heart rate.
 
+For near-real-time updates, set the app's Webhook URL (model version v2) to `https://<your public URL>/api/whoop/webhook`. WHOOP then calls the web app whenever a sleep, recovery or workout is scored, and it fetches the last two days at once. Requests are checked against the app's client secret.
+
 ## Connect an AI assistant
 
 **Claude Code, Codex, and other local agents.** Create a token on the home page. The page shows a ready-to-paste command:
