@@ -23,7 +23,7 @@ export default async function Timeline({ searchParams }: { searchParams: Promise
 
   return (
     <main className="wide">
-      <p><Link href="/">← Health Data</Link></p>
+      <p><Link href="/">← Today</Link></p>
       <h1>Timeline</h1>
       <div className="filters">
         <div className="chips">
