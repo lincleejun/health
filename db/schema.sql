@@ -269,9 +269,10 @@ COMMENT ON FUNCTION app.episodes IS 'What happened between two dates: recorded w
 CREATE TABLE IF NOT EXISTS app.note (
   id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   at         timestamptz NOT NULL DEFAULT now(),   -- when it happened, not when it was logged
-  kind       text        NOT NULL,                  -- meal / drink / caffeine / alcohol / symptom / mood / activity / medication / note
+  kind       text        NOT NULL,                  -- meal / drink / caffeine / alcohol / weight / workout / symptom / mood / activity / medication / note
   text       text        NOT NULL,
-  data       jsonb,                                 -- optional structure, e.g. {"kcal": 650} or {"score": 3}
+  data       jsonb,                                 -- fixed keys so it can be computed on: meal {kcal, protein_g}, weight {kg},
+                                                    -- workout {exercises: [{name, kg, sets, reps}]}, mood {score 1-5}, caffeine {mg}, alcohol {drinks}
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS note_at ON app.note (at);
@@ -327,3 +328,88 @@ LANGUAGE sql STABLE AS $$
    ORDER BY t.source, t.metric
 $$;
 COMMENT ON FUNCTION app.baseline IS 'One day compared with the owner''s previous 28 days, per metric and device: value, usual (mean), days in the baseline, z-score, flag (high / low / usual / baseline forming). SELECT * FROM app.baseline(''2026-12-20'').';
+
+
+-- ---- Analysis ----
+-- Everything the dashboard and the assistant show beyond single-day values, computed here so both show the same
+-- numbers. Each block carries its own sample size; a block with no input is null or has zero counts.
+CREATE OR REPLACE FUNCTION app.insights(for_day date)
+RETURNS jsonb LANGUAGE sql STABLE AS $$
+  WITH nights AS (  -- main sleeps of the 7 days ending on for_day, with WHOOP's own estimate of sleep need
+    SELECT d.day, d.sleep_h, d.sleep_start, d.sleep_end,
+           (s.data->'score'->'sleep_needed'->>'baseline_milli')::numeric / 3600000 AS need_h
+      FROM whoop.day d
+      JOIN whoop.record r ON r.kind = 'recovery' AND r.id = d.cycle_id
+      JOIN whoop.record s ON s.kind = 'sleep' AND s.id = r.data->>'sleep_id'
+     WHERE d.day > for_day - 7 AND d.day <= for_day AND d.sleep_h IS NOT NULL
+  ), clock AS (  -- minutes after noon, so times either side of midnight average correctly
+    SELECT extract(epoch FROM sleep_start - (date_trunc('day', sleep_start - interval '12 hours') + interval '12 hours')) / 60 AS bed,
+           extract(epoch FROM sleep_end   - (date_trunc('day', sleep_end   - interval '12 hours') + interval '12 hours')) / 60 AS wake
+      FROM nights
+  ), wk AS (SELECT date_trunc('week', for_day)::date AS mon
+  ), workouts AS (  -- WHOOP workouts of the ISO week holding for_day and of the week before
+    SELECT (w.start_time::date >= wk.mon) AS this_week,
+           extract(epoch FROM (w.data->>'end')::timestamptz - w.start_time) / 60 AS minutes,
+           ((w.data->'score'->'zone_durations'->>'zone_two_milli')::numeric + (w.data->'score'->'zone_durations'->>'zone_three_milli')::numeric) / 60000 AS moderate,
+           ((w.data->'score'->'zone_durations'->>'zone_four_milli')::numeric + (w.data->'score'->'zone_durations'->>'zone_five_milli')::numeric) / 60000 AS vigorous
+      FROM whoop.record w, wk
+     WHERE w.kind = 'workout' AND w.start_time >= (wk.mon - 7)::timestamptz AND w.start_time < (wk.mon + 7)::timestamptz
+  ), trend AS (  -- 7-day mean against the 28 days before it, per metric, WHOOP only
+    SELECT m.metric,
+           round(avg(m.value) FILTER (WHERE m.day > for_day - 7), 1) AS last7, count(*) FILTER (WHERE m.day > for_day - 7) AS n7,
+           round(avg(m.value) FILTER (WHERE m.day <= for_day - 7), 1) AS before, count(*) FILTER (WHERE m.day <= for_day - 7) AS n_before,
+           round(stddev_samp(m.value) FILTER (WHERE m.day <= for_day - 7), 1) AS before_sd
+      FROM app.metric m
+     WHERE m.source = 'whoop' AND m.metric IN ('hrv', 'resting_hr', 'recovery') AND m.day <= for_day AND m.day > for_day - 35
+     GROUP BY m.metric
+  ), weights AS (
+    SELECT at, (data->>'kg')::numeric AS kg FROM app.note WHERE kind = 'weight' AND data->>'kg' IS NOT NULL AND at < (for_day + 1)::timestamptz
+  ), meals AS (
+    SELECT at::date AS day, count(*) AS meals, sum((data->>'kcal')::numeric) AS kcal, sum((data->>'protein_g')::numeric) AS protein_g,
+           count(*) FILTER (WHERE data->>'kcal' IS NULL) AS meals_without_kcal
+      FROM app.note WHERE kind = 'meal' AND at >= (for_day - 6)::timestamptz AND at < (for_day + 1)::timestamptz GROUP BY 1
+  ), vo2 AS (
+    SELECT day, (data->0->'generic'->>'vo2MaxPreciseValue')::numeric AS v FROM garmin.daily
+     WHERE metric = 'max_metrics' AND data->0->'generic'->>'vo2MaxPreciseValue' IS NOT NULL AND day <= for_day
+  )
+  SELECT jsonb_build_object(
+    'sleep', (SELECT jsonb_build_object(
+        'nights', count(*),
+        'avg_hours', round(avg(sleep_h), 2),
+        'need_hours', round(avg(need_h), 2),
+        -- net shortfall against WHOOP's baseline need over those nights, never below zero
+        'debt_hours', round(greatest(sum(need_h - sleep_h), 0), 1),
+        'avg_bedtime', (SELECT to_char(time '12:00' + avg(bed) * interval '1 minute', 'HH24:MI') FROM clock),
+        'avg_wake', (SELECT to_char(time '12:00' + avg(wake) * interval '1 minute', 'HH24:MI') FROM clock),
+        -- regularity: how many minutes bedtime and wake time typically move from night to night
+        'bedtime_spread_min', (SELECT round(stddev_samp(bed)) FROM clock),
+        'wake_spread_min', (SELECT round(stddev_samp(wake)) FROM clock)) FROM nights),
+    'trend', (SELECT jsonb_object_agg(metric, jsonb_build_object('last7', last7, 'days', n7, 'before', before, 'days_before', n_before,
+        -- only called a shift when both windows are filled and the 7-day mean left the earlier spread
+        'shift', CASE WHEN n7 < 5 OR n_before < 7 OR before_sd IS NULL THEN 'not enough days'
+                      WHEN last7 > before + before_sd THEN 'up' WHEN last7 < before - before_sd THEN 'down' ELSE 'steady' END)) FROM trend),
+    'training', (SELECT jsonb_build_object(
+        'week_start', (SELECT mon FROM wk),
+        'sessions', count(*) FILTER (WHERE this_week), 'minutes', round(coalesce(sum(minutes) FILTER (WHERE this_week), 0)),
+        -- WHOOP zones 2-3 counted as moderate, 4-5 as vigorous; guideline minutes = moderate + 2 x vigorous, target 150 a week
+        'moderate_min', round(coalesce(sum(moderate) FILTER (WHERE this_week), 0)), 'vigorous_min', round(coalesce(sum(vigorous) FILTER (WHERE this_week), 0)),
+        'guideline_min', round(coalesce(sum(moderate + 2 * vigorous) FILTER (WHERE this_week), 0)),
+        'last_week_sessions', count(*) FILTER (WHERE NOT this_week),
+        'last_week_guideline_min', round(coalesce(sum(moderate + 2 * vigorous) FILTER (WHERE NOT this_week), 0)),
+        'strength_sessions_logged', (SELECT count(*) FROM app.note n, wk WHERE n.kind = 'workout' AND n.at >= wk.mon::timestamptz AND n.at < (wk.mon + 7)::timestamptz)) FROM workouts),
+    'weight', (SELECT CASE WHEN count(*) = 0 THEN NULL ELSE jsonb_build_object(
+        'entries', count(*),
+        'latest_kg', (SELECT kg FROM weights ORDER BY at DESC LIMIT 1), 'latest_on', (SELECT at::date FROM weights ORDER BY at DESC LIMIT 1),
+        'avg_7d_kg', round(avg(kg) FILTER (WHERE at >= (for_day - 6)::timestamptz), 1),
+        'avg_prev_7d_kg', round(avg(kg) FILTER (WHERE at >= (for_day - 13)::timestamptz AND at < (for_day - 6)::timestamptz), 1),
+        -- change between the two weekly means; null until both weeks have a weigh-in
+        'change_kg_per_week', round(avg(kg) FILTER (WHERE at >= (for_day - 6)::timestamptz) - avg(kg) FILTER (WHERE at >= (for_day - 13)::timestamptz AND at < (for_day - 6)::timestamptz), 1)) END FROM weights),
+    'food', (SELECT jsonb_agg(jsonb_build_object('day', day, 'meals', meals, 'kcal', kcal, 'protein_g', protein_g, 'meals_without_kcal', meals_without_kcal) ORDER BY day) FROM meals),
+    'running', (SELECT CASE WHEN count(*) = 0 THEN NULL ELSE jsonb_build_object(
+        'vo2max', (SELECT v FROM vo2 ORDER BY day DESC LIMIT 1), 'measured_on', max(day),
+        'vo2max_90_days_earlier', (SELECT v FROM vo2 WHERE day <= (SELECT max(day) FROM vo2) - 90 ORDER BY day DESC LIMIT 1),
+        'runs_last_90_days', (SELECT count(*) FROM garmin.activities a WHERE a.type LIKE '%running' AND a.start_time >= (for_day - 90)::timestamptz AND a.start_time < (for_day + 1)::timestamptz),
+        'last_run', (SELECT max(a.start_time)::date FROM garmin.activities a WHERE a.type LIKE '%running')) END FROM vo2)
+  )
+$$;
+COMMENT ON FUNCTION app.insights IS 'Analysis for one day as JSON: sleep (7 nights: average, need, debt, regularity), trend (7-day HRV / resting HR / recovery against the weeks before), training (this ISO week: sessions, heart-rate-zone minutes against the 150-minute guideline), weight and food (from the owner''s notes), running (Garmin VO2max). SELECT app.insights(''2026-12-20'').';

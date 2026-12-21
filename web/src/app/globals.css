@@ -137,3 +137,18 @@ a.item{color:inherit}
 .legend i.band,.line i.band{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;opacity:.8}
 .line .hr{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .line div:first-child::first-letter{text-transform:uppercase}
+
+/* ───── Today ───── */
+.wide h1 .sub{font-weight:400;margin-left:6px}
+.nav{display:flex;gap:14px;margin-bottom:14px}.nav a{color:var(--accent);font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.tiles .alert{padding:12px 12px 8px}.tiles .num{font-size:26px;margin:2px 0}
+.spark{display:block;width:100%;height:28px;margin-top:8px}
+.spark rect{fill:var(--accent);opacity:.35}.spark rect.now{opacity:1}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:0 16px;align-items:start}
+.card.rows{padding:2px 14px;margin-top:6px}
+.card.empty{padding:18px 14px;margin-top:6px}
+.line .val{white-space:nowrap;font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
+.line .bar{display:block;max-width:220px}
+.say{font-size:13px;color:var(--muted);margin:8px 2px 0}.say q{color:var(--text)}
+@media (max-width:640px){.tiles{grid-template-columns:1fr 1fr}.cols{grid-template-columns:1fr}}
