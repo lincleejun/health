@@ -413,3 +413,278 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
   )
 $$;
 COMMENT ON FUNCTION app.insights IS 'Analysis for one day as JSON: sleep (7 nights: average, need, debt, regularity), trend (7-day HRV / resting HR / recovery against the weeks before), training (this ISO week: sessions, heart-rate-zone minutes against the 150-minute guideline), weight and food (from the owner''s notes), running (Garmin VO2max). SELECT app.insights(''2026-12-20'').';
+
+
+-- ---- Behaviour: what the numbers say the owner has been doing ----
+-- One row per habit over the 14 days ending on for_day: how often it happened, what it cost in the owner's own
+-- next-morning numbers, and the one change to make. A cost is stated only when both groups of days have at least
+-- 4 members; otherwise the row says the data cannot show it yet. verdict: bad / watch / good / unknown.
+CREATE OR REPLACE FUNCTION app.habits(for_day date)
+RETURNS TABLE (habit text, verdict text, title text, how_often text, cost text, change text)
+LANGUAGE sql STABLE AS $$
+  WITH n AS (  -- nights: the main sleep that ended on each day, with the day before it
+    SELECT d.day, d.sleep_h, d.in_bed_h, d.hrv_rmssd AS hrv, d.recovery_score AS rec, d.resting_hr AS rhr,
+           extract(isodow FROM d.day) IN (6, 7) AS weekend,
+           extract(epoch FROM d.sleep_start - (date_trunc('day', d.sleep_start - interval '12 hours') + interval '12 hours')) / 60 AS bed,
+           extract(epoch FROM d.sleep_end - (date_trunc('day', d.sleep_end - interval '12 hours') + interval '12 hours')) / 60 AS wake,
+           (s.data->'score'->'sleep_needed'->>'baseline_milli')::numeric / 3600000 AS need,
+           p.strain AS prev_strain
+      FROM whoop.day d
+      JOIN whoop.record r ON r.kind = 'recovery' AND r.id = d.cycle_id
+      JOIN whoop.record s ON s.kind = 'sleep' AND s.id = r.data->>'sleep_id'
+      LEFT JOIN whoop.day p ON p.day = d.day - 1
+     WHERE d.day > for_day - 14 AND d.day <= for_day AND d.sleep_h IS NOT NULL
+  ), days AS (  -- finished days only: for_day itself is still running
+    SELECT c.day, c.strain,
+           coalesce((SELECT sum(((w.data->'score'->'zone_durations'->>'zone_two_milli')::numeric + (w.data->'score'->'zone_durations'->>'zone_three_milli')::numeric
+                               + (w.data->'score'->'zone_durations'->>'zone_four_milli')::numeric + (w.data->'score'->'zone_durations'->>'zone_five_milli')::numeric) / 60000)
+                       FROM whoop.record w WHERE w.kind = 'workout' AND w.start_time::date = c.day), 0) AS zone_min
+      FROM whoop.day c WHERE c.day >= for_day - 14 AND c.day < for_day AND c.strain IS NOT NULL
+  ), gym AS (  -- planned gym slots from the routine in those days, and whether anything was recorded or logged in them
+    SELECT g.day,
+           EXISTS (SELECT 1 FROM whoop.record w WHERE w.kind = 'workout' AND w.start_time::date = g.day
+                      AND w.start_time::time BETWEEN r.start_time - interval '45 minutes' AND r.end_time)
+           OR EXISTS (SELECT 1 FROM app.note t WHERE t.kind = 'workout' AND t.at::date = g.day) AS done
+      FROM app.routine r, generate_series(for_day - 14, for_day - 1, interval '1 day') AS gs(ts), LATERAL (SELECT gs.ts::date AS day) g
+     WHERE r.label = 'gym' AND extract(isodow FROM g.day)::int = ANY (r.dow)
+  ), sd AS (SELECT stddev_samp(hrv) AS hrv_sd, avg(hrv) AS hrv_mean, avg(prev_strain) AS strain_mean, stddev_samp(prev_strain) AS strain_sd FROM n
+  ), drinks AS (SELECT (at + interval '12 hours')::date AS morning FROM app.note WHERE kind = 'alcohol' AND at >= (for_day - 14)::timestamptz)
+  -- 1. late nights
+  SELECT 'late_nights', CASE WHEN count(*) FILTER (WHERE bed >= 780) * 3 >= count(*) THEN 'bad' WHEN count(*) FILTER (WHERE bed >= 780) > 0 THEN 'watch' ELSE 'good' END,
+         'Going to sleep after 1 am',
+         format('%s of the last %s nights; earliest bedtime in that time %s', count(*) FILTER (WHERE bed >= 780), count(*), to_char(time '12:00' + min(bed) * interval '1 minute', 'HH24:MI')),
+         CASE WHEN count(*) FILTER (WHERE bed >= 780) < 4 OR count(*) FILTER (WHERE bed < 780) < 4 THEN 'too few nights of each kind to compare yet'
+              WHEN abs(avg(hrv) FILTER (WHERE bed >= 780) - avg(hrv) FILTER (WHERE bed < 780)) < (SELECT hrv_sd FROM sd) / 2
+                THEN format('no cost visible in next-morning HRV yet (%s vs %s ms); the cost is the morning: you only reach %s h by waking at %s',
+                            round(avg(hrv) FILTER (WHERE bed >= 780), 1), round(avg(hrv) FILTER (WHERE bed < 780), 1), round(avg(sleep_h), 1), to_char(time '12:00' + avg(wake) * interval '1 minute', 'HH24:MI'))
+              ELSE format('next-morning HRV %s ms after late nights, %s ms otherwise', round(avg(hrv) FILTER (WHERE bed >= 780), 1), round(avg(hrv) FILTER (WHERE bed < 780), 1)) END,
+         'Lights out by 00:30 on work nights'
+    FROM n HAVING count(*) > 0
+  UNION ALL  -- 2. irregular hours
+  SELECT 'irregular_hours', CASE WHEN stddev_samp(bed) >= 60 THEN 'bad' WHEN stddev_samp(bed) >= 40 THEN 'watch' ELSE 'good' END,
+         'Bedtime that moves around',
+         format('bedtime shifts about %s min from night to night, between %s and %s', round(stddev_samp(bed)), to_char(time '12:00' + min(bed) * interval '1 minute', 'HH24:MI'), to_char(time '12:00' + max(bed) * interval '1 minute', 'HH24:MI')),
+         format('weekend wake-up is %s min %s than on work days', abs(round(avg(wake) FILTER (WHERE weekend) - avg(wake) FILTER (WHERE NOT weekend))),
+                CASE WHEN avg(wake) FILTER (WHERE weekend) < avg(wake) FILTER (WHERE NOT weekend) THEN 'earlier' ELSE 'later' END),
+         'Keep bedtime inside one 30-minute window all week'
+    FROM n HAVING count(*) >= 5
+  UNION ALL  -- 3. lying awake in bed
+  SELECT 'lying_awake', CASE WHEN count(*) FILTER (WHERE in_bed_h - sleep_h >= 1.4) >= 3 THEN 'bad' WHEN count(*) FILTER (WHERE in_bed_h - sleep_h >= 1.4) > 0 THEN 'watch' ELSE 'good' END,
+         'Long stretches awake in bed',
+         format('%s of the last %s nights had 1.4 h or more awake in bed (longest %s h in bed for %s h asleep)', count(*) FILTER (WHERE in_bed_h - sleep_h >= 1.4), count(*),
+                (SELECT in_bed_h FROM n ORDER BY in_bed_h - sleep_h DESC LIMIT 1), (SELECT sleep_h FROM n ORDER BY in_bed_h - sleep_h DESC LIMIT 1)),
+         'phone or lying in after waking counts as time in bed and drags sleep efficiency down',
+         'Get out of bed when you wake up; no phone in bed'
+    FROM n HAVING count(*) > 0
+  UNION ALL  -- 4. days with no real movement
+  SELECT 'sedentary_days', CASE WHEN count(*) FILTER (WHERE zone_min < 10) * 3 >= count(*) * 2 THEN 'bad' WHEN count(*) FILTER (WHERE zone_min < 10) * 3 >= count(*) THEN 'watch' ELSE 'good' END,
+         'Days without getting your heart rate up',
+         format('%s of the last %s days had under 10 minutes above an easy heart rate; %s min in total', count(*) FILTER (WHERE zone_min < 10), count(*), round(sum(zone_min))),
+         (SELECT CASE WHEN count(*) FILTER (WHERE prev_strain >= strain_mean + strain_sd) = 0 THEN 'no hard day in this period to measure against'
+                      ELSE format('the %s time(s) you did push, next-morning recovery was %s%% against %s%% otherwise: a low base makes effort expensive',
+                                  count(*) FILTER (WHERE prev_strain >= strain_mean + strain_sd), round(avg(rec) FILTER (WHERE prev_strain >= strain_mean + strain_sd)), round(avg(rec) FILTER (WHERE prev_strain < strain_mean + strain_sd))) END
+            FROM n, sd GROUP BY strain_mean, strain_sd),
+         '20 minutes a day with heart rate clearly up (brisk walk uphill, bike, easy run)'
+    FROM days HAVING count(*) > 0
+  UNION ALL  -- 5. skipped gym slots
+  SELECT 'skipped_gym', CASE WHEN count(*) FILTER (WHERE done) = 0 THEN 'bad' WHEN count(*) FILTER (WHERE done) * 2 < count(*) THEN 'watch' ELSE 'good' END,
+         'Gym slot in your routine',
+         format('%s of %s planned sessions show up in the data', count(*) FILTER (WHERE done), count(*)),
+         'lifting barely raises heart rate, so WHOOP misses it unless you start an activity or tell the assistant',
+         'After each session, tell the assistant the exercises, weight, sets and reps'
+    FROM gym HAVING count(*) > 0
+  UNION ALL  -- 6. short nights
+  SELECT 'short_nights', CASE WHEN count(*) FILTER (WHERE sleep_h < need - 1) >= 3 THEN 'bad' WHEN count(*) FILTER (WHERE sleep_h < need - 1) > 0 THEN 'watch' ELSE 'good' END,
+         'Nights more than an hour short of your sleep need',
+         format('%s of the last %s nights; average %s h against a need of %s h', count(*) FILTER (WHERE sleep_h < need - 1), count(*), round(avg(sleep_h), 1), round(avg(need), 1)),
+         CASE WHEN count(*) FILTER (WHERE sleep_h < need - 1) = 0 THEN 'none: your total sleep is fine, the timing is the issue' ELSE 'each one adds to sleep debt for the following days' END,
+         CASE WHEN count(*) FILTER (WHERE sleep_h < need - 1) = 0 THEN 'Nothing to change' ELSE 'On a short night, make the next one early instead of sleeping in' END
+    FROM n HAVING count(*) > 0
+  UNION ALL  -- 7. alcohol, only knowable from what the owner logs
+  SELECT 'alcohol', CASE WHEN (SELECT count(*) FROM drinks) = 0 THEN 'unknown' WHEN (SELECT count(DISTINCT morning) FROM drinks) >= 4 THEN 'bad' ELSE 'watch' END,
+         'Drinking',
+         CASE WHEN (SELECT count(*) FROM drinks) = 0 THEN 'nothing logged, so the data cannot tell a drink from a late night' ELSE format('%s evenings in the last 14 days', (SELECT count(DISTINCT morning) FROM drinks)) END,
+         CASE WHEN count(*) FILTER (WHERE day IN (SELECT morning FROM drinks)) < 4 OR count(*) FILTER (WHERE day NOT IN (SELECT morning FROM drinks)) < 4 THEN 'needs 4 logged evenings before a cost can be measured'
+              ELSE format('next-morning HRV %s ms after drinking, %s ms otherwise', round(avg(hrv) FILTER (WHERE day IN (SELECT morning FROM drinks)), 1), round(avg(hrv) FILTER (WHERE day NOT IN (SELECT morning FROM drinks)), 1)) END,
+         'Tell the assistant every time you drink, even one glass'
+    FROM n HAVING count(*) > 0
+$$;
+COMMENT ON FUNCTION app.habits IS 'Behaviour behind the numbers over the 14 days ending on a date: late nights, irregular hours, lying awake in bed, days without movement, skipped gym slots, short nights, alcohol. Each row: verdict (bad / watch / good / unknown), how often, what it cost in the owner''s own next-morning data (stated only with 4+ days in each group), and one change. SELECT * FROM app.habits(''2026-12-20'').';
+
+
+-- ---- Judgement: what to do today ----
+-- Fixed rules over the signals above; the assistant words them but adds none. kind: do (change something today),
+-- keep (carry on), ask (the data cannot explain itself), watch (not today's problem, but building). A rule never
+-- says "work less": it names the one thing to protect (tonight's sleep, alcohol, caffeine, training load).
+-- at = the moment being asked about, for the time-of-day rules.
+CREATE OR REPLACE FUNCTION app.advice(for_day date, at timestamptz DEFAULT now())
+RETURNS TABLE (rule text, kind text, topic text, priority int, headline text, action text, why text)
+LANGUAGE sql STABLE AS $$
+  WITH t AS (SELECT jsonb_object_agg(metric, jsonb_build_object('v', value, 'u', usual, 'z', z)) AS j FROM app.baseline(for_day) WHERE source = 'whoop'
+  ), y AS (SELECT jsonb_object_agg(metric, jsonb_build_object('v', value, 'u', usual, 'z', z)) AS j FROM app.baseline(for_day - 1) WHERE source = 'whoop'
+  ), i AS (SELECT app.insights(for_day) AS j
+  ), f AS (  -- the facts every rule reads
+    SELECT (t.j->'recovery'->>'v')::numeric AS rec, (t.j->'recovery'->>'u')::numeric AS rec_u, (t.j->'recovery'->>'z')::numeric AS rec_z,
+           (t.j->'hrv'->>'v')::numeric AS hrv, (t.j->'hrv'->>'u')::numeric AS hrv_u, (t.j->'hrv'->>'z')::numeric AS hrv_z,
+           (t.j->'resting_hr'->>'v')::numeric AS rhr, (t.j->'resting_hr'->>'u')::numeric AS rhr_u, (t.j->'resting_hr'->>'z')::numeric AS rhr_z,
+           (t.j->'respiratory_rate'->>'z')::numeric AS resp_z, (t.j->'skin_temp_c'->>'z')::numeric AS temp_z,
+           (t.j->'sleep_h'->>'v')::numeric AS sleep_h, (t.j->'bedtime'->>'v')::numeric AS bed, (t.j->'bedtime'->>'u')::numeric AS bed_u,
+           (y.j->'strain'->>'v')::numeric AS y_strain, (y.j->'strain'->>'z')::numeric AS y_strain_z,
+           (i.j->'sleep'->>'need_hours')::numeric AS need, (i.j->'sleep'->>'debt_hours')::numeric AS debt,
+           i.j->'trend'->'hrv'->>'shift' AS hrv_shift, i.j->'trend'->'resting_hr'->>'shift' AS rhr_shift,
+           -- usual bedtime as a clock time, from the 7-night average
+           (i.j->'sleep'->>'avg_bedtime')::time AS usual_bed,
+           EXISTS (SELECT 1 FROM app.note n WHERE n.kind = 'alcohol' AND n.at >= (for_day - 1)::timestamptz + interval '12 hours' AND n.at < for_day::timestamptz + interval '8 hours') AS drank,
+           EXISTS (SELECT 1 FROM app.note n WHERE n.kind = 'caffeine' AND n.at >= (for_day - 1)::timestamptz + interval '15 hours' AND n.at < for_day::timestamptz + interval '4 hours') AS late_coffee,
+           EXISTS (SELECT 1 FROM app.note n WHERE n.at >= (for_day - 1)::timestamptz AND n.at < (for_day + 1)::timestamptz) AS any_note
+      FROM t, y, i
+  ), s AS (  -- signals
+    SELECT f.*,
+           (rec < 34 OR rec_z <= -1.5 OR hrv_z <= -1.5 OR rhr_z >= 1.5) AS dipped,
+           (resp_z >= 1.5 AND (rhr_z >= 1.5 OR temp_z >= 1.5)) AS maybe_ill,
+           (y_strain_z >= 1.5) AS hard_yesterday,
+           (bed IS NOT NULL AND bed_u IS NOT NULL AND bed >= bed_u + 1) AS late_last_night,
+           (sleep_h IS NOT NULL AND need IS NOT NULL AND sleep_h < need - 1) AS short_night,
+           -- tonight's target: 45 minutes before the usual bedtime when something needs repaying, never later than the usual
+           usual_bed - CASE WHEN rec < 34 OR rec_z <= -1.5 OR hrv_z <= -1.5 OR rhr_z >= 1.5 OR debt >= 2 OR (sleep_h < need - 1) THEN interval '45 minutes' ELSE interval '0' END AS target_bed
+      FROM f
+  ), h AS (SELECT * FROM app.habits(for_day))
+  -- 1. possible illness outranks everything
+  SELECT 'possible_illness', 'do', 'health', 1, 'Your body may be fighting something',
+         'No hard training today, drink more water, early night. If it lasts three days or you feel unwell, see a doctor.',
+         'Breathing rate is up together with resting heart rate or skin temperature: the pattern that usually comes before feeling ill.'
+    FROM s WHERE maybe_ill
+  UNION ALL  -- 2. dipped, and the cause is known: a normal response, so work as usual and protect tonight
+  SELECT 'expected_dip', 'do', 'training', 2, 'Low recovery today, and it is the expected price of yesterday',
+         'Work as normal. Keep exercise easy (a walk, nothing heavy). The fix is tonight, not today.',
+         format('Recovery %s%% (usually %s%%), HRV %s ms (usually %s), resting heart rate %s (usually %s). %s', rec, rec_u, hrv, hrv_u, rhr, rhr_u,
+                concat_ws(' ', CASE WHEN hard_yesterday THEN format('Yesterday''s strain was %s, well above your usual.', y_strain) END,
+                               CASE WHEN drank THEN 'You logged alcohol last night.' END,
+                               CASE WHEN late_last_night THEN 'You went to sleep over an hour later than usual.' END,
+                               CASE WHEN short_night THEN format('You slept %s h against a need of %s h.', sleep_h, need) END))
+    FROM s WHERE dipped AND NOT maybe_ill AND (hard_yesterday OR drank OR late_last_night OR short_night)
+  UNION ALL  -- 3. dipped with no recorded cause: ask, do not guess
+  SELECT 'unexplained_dip', 'ask', 'health', 2, 'Your numbers dipped and nothing on record explains it',
+         'Tell the assistant what last night was like: alcohol, a late or heavy meal, a stressful day, feeling unwell. Keep exercise easy meanwhile.',
+         format('Recovery %s%% (usually %s%%), HRV %s ms (usually %s), resting heart rate %s (usually %s). No hard day, late night, short night or logged drink before it.', rec, rec_u, hrv, hrv_u, rhr, rhr_u)
+    FROM s WHERE dipped AND NOT maybe_ill AND NOT (hard_yesterday OR drank OR late_last_night OR short_night)
+  UNION ALL  -- 4. tonight's sleep, whenever something needs repaying
+  SELECT 'protect_sleep', 'do', 'sleep', 3, format('Be asleep by %s tonight', to_char(target_bed, 'HH24:MI')),
+         format('Lights out by %s, 45 minutes before your usual %s. Last caffeine before %s. No alcohol tonight.', to_char(target_bed, 'HH24:MI'), to_char(usual_bed, 'HH24:MI'), to_char(target_bed - interval '10 hours', 'HH24:MI')),
+         CASE WHEN dipped THEN 'One early night does more for tomorrow''s recovery than anything you do during the day.'
+              WHEN debt >= 2 THEN format('You are %s h short over the last week.', debt) ELSE format('Last night was %s h against a need of %s h.', sleep_h, need) END
+    FROM s WHERE usual_bed IS NOT NULL AND (dipped OR debt >= 2 OR short_night)
+  UNION ALL  -- 5. a week-long slide is a different message from one bad morning
+  SELECT 'sliding', 'watch', 'recovery', 4, 'Recovery has been sliding for a week',
+         'Hold training where it is and get two early nights before adding anything.',
+         format('7-day HRV %s, 7-day resting heart rate %s, against the weeks before.', hrv_shift, rhr_shift)
+    FROM s WHERE hrv_shift = 'down' OR rhr_shift = 'up'
+  UNION ALL  -- 6. recovered but not moving: the day to train
+  SELECT 'train_today', 'do', 'training', 3, 'You are recovered and have barely moved: train today',
+         coalesce((SELECT format('Use your %s slot: 20 minutes or more with your heart rate clearly up, then tell the assistant what you did.', to_char(r.start_time, 'HH24:MI'))
+                     FROM app.routine r WHERE r.label = 'gym' AND extract(isodow FROM for_day)::int = ANY (r.dow) LIMIT 1),
+                  'Get 20 minutes or more with your heart rate clearly up: a brisk uphill walk, a bike, an easy run.'),
+         (SELECT h.how_often FROM h WHERE h.habit = 'sedentary_days')
+    FROM s WHERE NOT dipped AND NOT maybe_ill AND rec >= 67 AND (SELECT h.verdict FROM h WHERE h.habit = 'sedentary_days') = 'bad'
+  UNION ALL  -- 7. nothing wrong: say so
+  SELECT 'all_clear', 'keep', 'recovery', 5, 'Nothing to fix today',
+         'Carry on. Put your hardest work or your hardest workout today.',
+         format('Recovery %s%%, HRV %s ms, resting heart rate %s: all inside your usual range.', rec, hrv, rhr)
+    FROM s WHERE rec IS NOT NULL AND NOT dipped AND NOT maybe_ill AND debt < 2 AND NOT short_night
+  UNION ALL  -- 8. the habit that is costing the most, once a day
+  SELECT 'habit_' || h.habit, 'watch', 'habit', 6, h.title, h.change, h.how_often || '. ' || h.cost
+    FROM h WHERE h.verdict = 'bad'
+  UNION ALL  -- 9. time of day: past the caffeine line
+  SELECT 'caffeine_cutoff', 'do', 'caffeine', 3, 'No more caffeine today',
+         format('It is past %s, ten hours before tonight''s bedtime.', to_char(target_bed - interval '10 hours', 'HH24:MI')),
+         'Caffeine taken later than this is still active when you try to sleep.'
+    FROM s WHERE target_bed IS NOT NULL AND for_day = at::date AND at::time >= target_bed - interval '10 hours' AND at::time < time '23:59' AND at::time > time '12:00'
+  UNION ALL  -- 10. time of day: wind-down
+  SELECT 'wind_down', 'do', 'sleep', 2, 'Start winding down now',
+         format('Screens off and lights low: your target tonight is %s.', to_char(target_bed, 'HH24:MI')),
+         'The last hour before bed decides how fast you fall asleep.'
+    FROM s WHERE target_bed IS NOT NULL
+      -- within the hour before the target, which may sit on either side of midnight
+      AND (at - (at::date + target_bed) BETWEEN interval '-1 hour' AND interval '0'
+        OR at - (at::date + target_bed + interval '1 day') BETWEEN interval '-1 hour' AND interval '0')
+  ORDER BY 4, 1
+$$;
+COMMENT ON FUNCTION app.advice IS 'What to do today, from fixed rules: kind (do / keep / ask / watch), topic, headline, action, why. Second argument is the moment asked about, for the caffeine and wind-down rules. SELECT * FROM app.advice(''2026-12-20'').';
+
+-- ---- Notifications ----
+-- An outbox: rules that fired, once per day and rule. Delivery is a separate step (health.py notify), so a
+-- channel can be added or changed without touching the rules. Only the owner connection writes here.
+CREATE TABLE IF NOT EXISTS app.notification (
+  id           bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  day          date        NOT NULL,
+  rule         text        NOT NULL,
+  kind         text        NOT NULL,
+  topic        text        NOT NULL,
+  headline     text        NOT NULL,
+  action       text        NOT NULL,
+  why          text        NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  delivered_at timestamptz,
+  UNIQUE (day, rule)
+);
+COMMENT ON TABLE app.notification IS 'Advice that fired, once per day and rule; delivered_at is null until a channel has sent it.';
+
+-- Queue today's advice. Called after every sync; safe to call again, a rule is queued once per day.
+CREATE OR REPLACE FUNCTION app.queue_notifications() RETURNS int LANGUAGE sql AS $$
+  WITH d AS (SELECT max(day) AS day FROM whoop.day WHERE recovery_score IS NOT NULL),
+       ins AS (
+    INSERT INTO app.notification (day, rule, kind, topic, headline, action, why)
+    SELECT d.day, a.rule, a.kind, a.topic, a.headline, a.action, a.why
+      FROM d, app.advice(d.day) a
+     WHERE d.day >= current_date - 1   -- never notify about an old day after a long gap in syncing
+       AND (a.rule NOT LIKE 'habit_%' OR extract(isodow FROM current_date) = 1)   -- habits once a week, on Monday, not every day
+    ON CONFLICT (day, rule) DO NOTHING RETURNING 1)
+  SELECT count(*)::int FROM ins
+$$;
+
+-- ---- Capabilities ----
+-- What the system can tell, from which signal, and what is waiting for a sensor. status is computed from the data.
+CREATE OR REPLACE VIEW app.capability AS
+WITH have AS (
+  SELECT (SELECT count(*) FROM whoop.day WHERE recovery_score IS NOT NULL) AS whoop_days,
+         (SELECT max(day) FROM garmin.day WHERE stress_avg > 0) AS garmin_last,
+         (SELECT count(*) FROM app.note WHERE kind = 'meal') AS meals, (SELECT count(*) FROM app.note WHERE kind = 'weight') AS weights,
+         (SELECT count(*) FROM app.note WHERE kind = 'alcohol') AS drinks, (SELECT count(*) FROM app.note WHERE kind = 'workout') AS lifts,
+         (SELECT count(*) FROM app.note WHERE kind = 'caffeine') AS coffees, (SELECT count(*) FROM app.routine) AS routine)
+SELECT c.capability, c.signal, c.source,
+       CASE c.gate WHEN 'whoop' THEN CASE WHEN whoop_days >= 7 THEN 'live' WHEN whoop_days > 0 THEN format('learning: %s of 7 days', whoop_days) ELSE 'waiting for WHOOP' END
+                   WHEN 'whoop14' THEN CASE WHEN whoop_days >= 14 THEN 'live' ELSE format('learning: %s of 14 days', whoop_days) END
+                   WHEN 'garmin' THEN CASE WHEN garmin_last >= current_date - 2 THEN 'live' ELSE format('waiting: Garmin last worn %s', coalesce(garmin_last::text, 'never')) END
+                   WHEN 'meal' THEN CASE WHEN meals > 0 THEN 'live' ELSE 'waiting for you to log meals' END
+                   WHEN 'weight' THEN CASE WHEN weights >= 2 THEN 'live' ELSE 'waiting for weigh-ins' END
+                   WHEN 'alcohol' THEN CASE WHEN drinks >= 4 THEN 'live' ELSE format('learning: %s of 4 logged evenings', drinks) END
+                   WHEN 'caffeine' THEN CASE WHEN coffees > 0 THEN 'live' ELSE 'waiting for you to log caffeine' END
+                   WHEN 'lift' THEN CASE WHEN lifts > 0 THEN 'live' ELSE 'waiting for you to log lifts' END
+                   WHEN 'routine' THEN CASE WHEN routine > 0 THEN 'live' ELSE 'waiting for your usual week' END
+                   ELSE c.gate END AS status
+  FROM have, (VALUES
+    -- direct: WHOOP measures it
+    ('Did I recover overnight?', 'direct: recovery, HRV, resting heart rate against your own 28 days', 'WHOOP', 'whoop'),
+    ('Did I sleep enough, and when?', 'direct: sleep stages, time in bed, bedtime, wake time, sleep need', 'WHOOP', 'whoop'),
+    ('How hard was the day?', 'direct: day strain, average and peak heart rate, heart-rate-zone minutes', 'WHOOP', 'whoop'),
+    -- indirect: inferred from several direct signals
+    ('Am I coming down with something?', 'indirect: breathing rate up with resting heart rate or skin temperature up', 'WHOOP', 'whoop'),
+    ('Why is recovery low today?', 'indirect: yesterday''s strain, last night''s bedtime and length, logged alcohol', 'WHOOP + what you log', 'whoop'),
+    ('What are my bad habits?', 'indirect: late nights, moving bedtime, lying awake, days without movement, skipped gym slots', 'WHOOP + your routine', 'whoop14'),
+    ('What does each habit cost me?', 'indirect: next-morning HRV and recovery on days with and without the habit', 'WHOOP', 'whoop14'),
+    ('Was a day stressful without exercise?', 'indirect: day average heart rate and strain high with no workout', 'WHOOP', 'whoop14'),
+    ('What should I do today?', 'rules over all of the above: train or not, tonight''s bedtime, caffeine cut-off, alcohol', 'WHOOP + your routine', 'whoop'),
+    -- what the owner tells the assistant
+    ('What does drinking cost me?', 'next-morning HRV after logged drinks against other nights', 'you tell the assistant', 'alcohol'),
+    ('Does late caffeine hurt my sleep?', 'time to fall asleep and sleep efficiency after logged late caffeine', 'you tell the assistant', 'caffeine'),
+    ('Am I losing or gaining weight?', 'weekly mean of weigh-ins', 'you tell the assistant, or a scale', 'weight'),
+    ('How much am I really burning?', 'weight change against logged intake', 'meals + weigh-ins', 'meal'),
+    ('Am I getting stronger?', 'weight x reps per exercise over time', 'you tell the assistant', 'lift'),
+    ('What was I doing when my heart rate rose?', 'unrecorded episodes named from your usual week', 'your routine', 'routine'),
+    -- waiting for a sensor
+    ('Am I stressed right now?', 'intraday heart rate and stress while sitting still', 'Garmin worn in the day, or Apple Watch', 'garmin'),
+    ('Is this focus, anxiety or a meeting?', 'intraday heart rate against what the calendar says you were doing', 'intraday heart rate + calendar', 'waiting for a calendar connection'),
+    ('How did that meal hit me?', 'glucose rise and fall after eating', 'continuous glucose monitor', 'waiting for a glucose sensor'),
+    ('Should I eat now?', 'glucose trend with time since the last meal', 'continuous glucose monitor', 'waiting for a glucose sensor')
+  ) AS c(capability, signal, source, gate);
+COMMENT ON VIEW app.capability IS 'What the system can tell the owner, from which direct or indirect signal, and whether it is live, still learning, or waiting for a sensor or for something to be logged.';

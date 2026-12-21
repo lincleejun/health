@@ -28,3 +28,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SINCE: ${{ inputs.since }}
+      - run: uv run health.py notify # queue today's advice; sent only if the NOTIFY_URL secret is set
+        if: always()
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          NOTIFY_URL: ${{ secrets.NOTIFY_URL }}

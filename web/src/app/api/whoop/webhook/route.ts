@@ -73,5 +73,7 @@ export async function POST(request: Request) {
       records++;
     }
   }
+  // new data may change today's advice: queue it now, the scheduled job delivers it
+  await pool.query("SELECT app.queue_notifications()");
   return Response.json({ ok: true, records });
 }

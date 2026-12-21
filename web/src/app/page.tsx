@@ -13,6 +13,7 @@ const NAMES: Record<string, string> = {
 };
 const UNITS: Record<string, string> = { recovery: "%", hrv: " ms", resting_hr: " bpm", sleep_h: " h", deep_h: " h", rem_h: " h", awake_h: " h", sleep_efficiency: "%", spo2: "%", skin_temp_c: " °C" };
 const HEAD = ["recovery", "hrv", "resting_hr", "sleep_h"];
+const KIND = { do: "do", keep: "carry on", ask: "tell me", watch: "watch" } as const;
 
 // bedtime is stored as hours after noon so nights either side of midnight stay in order
 const show = (metric: string, v: number | null) =>
@@ -56,7 +57,7 @@ const Say = ({ children }: { children: React.ReactNode }) => <p className="say">
 export default async function Today() {
   await requireUser();
   const b = await brief();
-  const nav = <p className="nav"><Link href="/timeline">Timeline</Link><Link href="/settings">Settings</Link></p>;
+  const nav = <p className="nav"><Link href="/timeline">Timeline</Link><Link href="/capabilities">What it can tell</Link><Link href="/settings">Settings</Link></p>;
   if (!b) return <main className="wide"><h1>Today</h1>{nav}<div className="card empty">No device data yet. Connect a device in Settings.</div></main>;
 
   const { insights: x, metrics, history } = b;
@@ -65,13 +66,43 @@ export default async function Today() {
   const others = b.notes.filter((n) => n.kind !== "meal");
   const today = x.food?.find((f: { day: string }) => f.day === b.day);
   const guideline = x.training?.guideline_min ?? 0;
+  // habits have their own section, so the day's list holds only what applies today
+  const today_advice = b.advice.filter((a) => !a.rule.startsWith("habit_"));
 
   return (
     <main className="wide">
       <h1>Today <span className="sub">{b.day}</span></h1>
       {nav}
 
-      <div className="tiles">{HEAD.map((n) => <Tile key={n} name={n} m={whoop(n)} history={history} today={b.day} />)}</div>
+      {/* Lead with what to do and the behaviour behind it; the numbers come after as the evidence. */}
+      <div className="sect">What to do today</div>
+      <div className="stack" style={{ marginTop: 6 }}>
+        {today_advice.map((a) => (
+          <div className={`card advice ${a.kind}`} key={a.rule}>
+            <div className="head"><span className={`badge ${a.kind === "keep" ? "acc" : a.kind === "ask" ? "warn" : "bad"}`}>{KIND[a.kind]}</span>{a.headline}</div>
+            <p>{a.action}</p>
+            <small>{a.why}</small>
+          </div>
+        ))}
+        {today_advice.length === 0 && <div className="card empty">No recovery reading yet today.</div>}
+      </div>
+
+      <div className="sect">Your habits, last 14 days</div>
+      <div className="card rows">
+        {b.habits.map((h) => (
+          <div className="line habit" key={h.habit}>
+            <div>
+              <span className={`badge ${h.verdict === "bad" ? "bad" : h.verdict === "watch" ? "warn" : h.verdict === "good" ? "acc" : "ok"}`}>{h.verdict === "unknown" ? "not logged" : h.verdict}</span>{h.title}
+              <small>{h.how_often}</small>
+              <small>{h.cost}</small>
+              {h.verdict !== "good" && <small className="change">→ {h.change}</small>}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="sect">The numbers behind it</div>
+      <div className="tiles" style={{ marginTop: 6 }}>{HEAD.map((n) => <Tile key={n} name={n} m={whoop(n)} history={history} today={b.day} />)}</div>
 
       {b.unusual.length > 0 && (
         <>
